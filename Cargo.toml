@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/runny-bench",
+    "crates/runny-lut",
+    "crates/runny-format",
+    "crates/runny-engine",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

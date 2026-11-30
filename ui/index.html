@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Runy — 1.58-bit Sparse CPU Runtime</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 42 42'%3E%3Crect width='42' height='42' rx='10' fill='%23f6f6f3'/%3E%3Cpath fill='%2325231d' fill-rule='evenodd' d='M6 5h17.5c9 0 14 4.8 14 11.4 0 5.4-3.4 9.2-9.8 10.3L38 37h-9L19.4 27H14v10H6V5zm8 6.2v9.6h8.8c4.2 0 6.6-1.8 6.6-4.8s-2.4-4.8-6.6-4.8H14z'/%3E%3Cpath fill='%23f54e00' d='M16.8 12.6l8.6 3.4-8.6 3.4z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- Left Collapsible Sidebar (Gemini structure) -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-top">
+        <button class="brand-btn" id="btnHomeBrand" title="Runy — New Chat">
+          <!-- Custom SVG replicating the Runy logo with orange play triangle inside R -->
+          <svg class="runy-wordmark" viewBox="0 0 138 48" width="84" height="29" aria-label="Runy">
+            <path fill="#25231d" fill-rule="evenodd" d="M3 4h18.2c9.3 0 14.5 4.8 14.5 11.7 0 5.6-3.5 9.6-10.1 10.8L36.2 37.5h-9.3l-9.9-10.4H11.4v10.4H3V4zm8.4 6.5v10h9.1c4.4 0 6.8-1.9 6.8-5s-2.4-5-6.8-5h-9.1z"/>
+            <path fill="#f54e00" d="M14.6 11.9l9.1 3.6-9.1 3.6z"/>
+            <path fill="#25231d" d="M40.5 13.8h7.7v13.4c0 3.4 2 5.2 5.1 5.2 3.1 0 5.5-2.1 5.5-5.6V13.8h7.7v23.7h-7.3v-3.2c-1.8 2.4-4.7 3.7-8.4 3.7-6.4 0-10.3-4.1-10.3-10.6V13.8z"/>
+            <path fill="#25231d" d="M72 13.8h7.3V17c1.8-2.4 4.8-3.7 8.5-3.7 6.4 0 10.4 4.1 10.4 10.6v13.6h-7.7V24.2c0-3.3-2-5.1-5.2-5.1-3.2 0-5.6 2.1-5.6 5.6v12.8H72V13.8z"/>
+            <path fill="#25231d" d="M101 13.8h8.2l6.6 15.8 6.4-15.8h8.2l-12.1 27c-2 4.6-6 6.4-12.7 5.8l1.5-6.1c3 .4 4.7-.7 5.7-3.4l.4-1L101 13.8z"/>
+          </svg>
+        </button>
+        <div class="sidebar-top-actions">
+          <button class="icon-btn" id="btnSidebarSearch" title="Filter models &amp; files" aria-label="Search">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+          </button>
+          <button class="icon-btn" id="btnCollapseSidebar" title="Collapse sidebar" aria-label="Collapse sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-search-wrap hidden" id="sidebarSearchWrap">
+        <input class="sidebar-search-input" id="sidebarSearchInput" type="text" placeholder="Filter models, files, tools…" />
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- Primary Navigation (mirrors Gemini's top nav list) -->
+        <nav class="sidebar-nav">
+          <button class="sidebar-nav-item active" id="btnNewChat" data-tab="chat">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+            <span>New chat</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="converter">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            <span>Converter (.rny)</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="compare">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <span>7B Comparison</span>
+          </button>
+          <button class="sidebar-nav-item" data-tab="viewer">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            <span>Workspace</span>
+          </button>
+          <button class="sidebar-nav-item" id="btnToggleTerminal">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>Terminal CLI</span>
+          </button>
+        </nav>
+
+        <!-- Models Section (mirrors Gemini's Notebooks section) -->
+        <div class="sidebar-section">
+          <div class="sidebar-section-label">Models</div>
+          <button class="sidebar-action-item" id="btnLoad7B">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            <span>Load 6.86B Model</span>
+          </button>
+          <div class="sidebar-list" id="modelList"></div>
+          <button class="sidebar-action-item subtle" id="btnRefreshModels">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+            <span>Refresh models</span>
+          </button>
+        </div>
+
+        <!-- Chats & Workspace Explorer (mirrors Gemini's All section) -->
+        <div class="sidebar-section">
+          <div class="sidebar-section-head">
+            <span class="sidebar-section-label" style="padding:0;">Workspace &amp; Tools</span>
+            <div class="sidebar-mini-tabs">
+              <button class="mini-tab active" data-sidepanel="files" title="Workspace Files">Files</button>
+              <button class="mini-tab" data-sidepanel="tools" title="Builtin Tools">Tools</button>
+              <button class="mini-tab" data-sidepanel="history" title="Recent Chats">Chats</button>
+            </div>
+          </div>
+          <div class="sidebar-list" id="fileList"></div>
+          <div class="sidebar-list hidden" id="toolList"></div>
+          <div class="sidebar-list hidden" id="chatHistoryList"></div>
+        </div>
+      </div>
+
+      <!-- Bottom Runtime Profile Footer (mirrors Gemini's user profile footer) -->
+      <div class="sidebar-footer">
+        <div class="runtime-profile">
+          <div class="runy-avatar" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="20" height="20">
+              <path fill="#25231d" fill-rule="evenodd" d="M4 4h11c5.6 0 8.8 2.9 8.8 7 0 3.3-2.1 5.7-6.1 6.4L24 24h-5.6l-6-6.2H9V24H4V4zm5 3.9v6h5.5c2.6 0 4.1-1.1 4.1-3s-1.5-3-4.1-3H9z"/>
+              <path fill="#f54e00" d="M11 8.8l5.4 2.1-5.4 2.1z"/>
+            </svg>
+          </div>
+          <div class="runtime-profile-text">
+            <div class="runtime-name" id="sidebarHwName">RUNNY CPU</div>
+            <div class="runtime-tier" id="sidebarHwTier">1.58-bit AVX2</div>
+          </div>
+        </div>
+        <button class="icon-btn" id="btnOpenDocsFooter" title="Architecture &amp; CLI Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Mobile Backdrop -->
+    <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
+    <!-- Main Content Shell -->
+    <div class="main-shell">
+      <!-- Top Bar -->
+      <header class="main-topbar">
+        <div class="topbar-left">
+          <button class="icon-btn expand-btn" id="btnExpandSidebar" title="Open sidebar" aria-label="Open sidebar">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg>
+          </button>
+          <span class="model-status-pill" id="navModelBadge">Loading…</span>
+          <span class="hw-inline-stat" id="hwStatusStrip">6 P-cores · 4 E-cores</span>
+        </div>
+        <div class="topbar-right">
+          <button class="pill-action-btn" id="btnOpenDocs">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>CLI &amp; Arch</span>
+          </button>
+          <button class="icon-btn" id="btnTopNewChat" title="New chat" aria-label="New chat">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Canvas -->
+      <main class="main-canvas">
+        <!-- Soft Gemini-inspired ambient radial glow (visible in empty chat state) -->
+        <div class="ambient-glow" id="ambientGlow" aria-hidden="true"></div>
+
+        <!-- PANEL 1: Gemini Chat & Agent -->
+        <section class="view-panel active chat-view is-empty" id="panel-chat">
+          <div class="chat-scroll" id="chatStream"></div>
+
+          <div class="composer-stage" id="composerStage">
+            <div class="welcome-hero" id="welcomeHero">
+              <div class="welcome-logo-badge">
+                <svg class="runy-wordmark" viewBox="0 0 138 48" width="112" height="39" aria-label="Runy">
+                  <path fill="#25231d" fill-rule="evenodd" d="M3 4h18.2c9.3 0 14.5 4.8 14.5 11.7 0 5.6-3.5 9.6-10.1 10.8L36.2 37.5h-9.3l-9.9-10.4H11.4v10.4H3V4zm8.4 6.5v10h9.1c4.4 0 6.8-1.9 6.8-5s-2.4-5-6.8-5h-9.1z"/>
+                  <path fill="#f54e00" d="M14.6 11.9l9.1 3.6-9.1 3.6z"/>
+                  <path fill="#25231d" d="M40.5 13.8h7.7v13.4c0 3.4 2 5.2 5.1 5.2 3.1 0 5.5-2.1 5.5-5.6V13.8h7.7v23.7h-7.3v-3.2c-1.8 2.4-4.7 3.7-8.4 3.7-6.4 0-10.3-4.1-10.3-10.6V13.8z"/>
+                  <path fill="#25231d" d="M72 13.8h7.3V17c1.8-2.4 4.8-3.7 8.5-3.7 6.4 0 10.4 4.1 10.4 10.6v13.6h-7.7V24.2c0-3.3-2-5.1-5.2-5.1-3.2 0-5.6 2.1-5.6 5.6v12.8H72V13.8z"/>
+                  <path fill="#25231d" d="M101 13.8h8.2l6.6 15.8 6.4-15.8h8.2l-12.1 27c-2 4.6-6 6.4-12.7 5.8l1.5-6.1c3 .4 4.7-.7 5.7-3.4l.4-1L101 13.8z"/>
+                </svg>
+              </div>
+              <h1 class="welcome-title">Where should we start?</h1>
+            </div>
+
+            <!-- Floating Gemini-style Pill Input -->
+            <div class="composer-container">
+              <!-- Options Popover (toggled by + button) -->
+              <div class="options-popover hidden" id="optionsPopover">
+                <div class="popover-title">Inference &amp; Agent Runtime Flags</div>
+                <div class="popover-grid">
+                  <label class="toggle-chip"><input type="checkbox" id="chkSpec" checked /> Speculative Lossless</label>
+                  <label class="toggle-chip"><input type="checkbox" id="chkEarlyExit" /> Early-Exit</label>
+                  <label class="toggle-chip"><input type="checkbox" id="chkFastI6" checked /> i6-FAST LUT</label>
+                  <label class="toggle-chip"><input type="checkbox" id="chkTools" checked /> Builtin Tools</label>
+                  <label class="toggle-chip"><input type="checkbox" id="chkOracle" /> Benchmark Sim</label>
+                </div>
+              </div>
+
+              <div class="composer-pill">
+                <button class="pill-plus-btn" id="btnToggleOptions" title="Runtime flags &amp; tools" aria-label="Runtime flags">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                  <span class="plus-dot" id="toolsIndicatorDot"></span>
+                </button>
+
+                <input class="composer-input" id="promptInput" type="text" placeholder="Ask Runy" autocomplete="off" />
+
+                <div class="composer-right">
+                  <select class="model-select-pill" id="selectModel" aria-label="Select model">
+                    <option value="preset:mini_test">mini_test</option>
+                    <option value="preset:ultra_sparse_7b">ultra_sparse_7b</option>
+                    <option value="preset:sparse_7b">sparse_7b</option>
+                  </select>
+                  <button class="send-circle-btn" id="btnSendPrompt" title="Run prompt" aria-label="Run prompt">
+                    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Gemini-style Chat | Task Mode Pills below input -->
+              <div class="mode-pills-row">
+                <div class="mode-segmented" role="tablist" aria-label="Interaction mode">
+                  <button class="mode-pill" id="modeChatBtn" data-mode="chat" role="tab" aria-selected="false">Chat</button>
+                  <button class="mode-pill active" id="modeTaskBtn" data-mode="task" role="tab" aria-selected="true">Task</button>
+                </div>
+                <div class="active-flags-summary" id="activeFlagsSummary"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 2: Universal .rny Converter -->
+        <section class="view-panel content-view" id="panel-converter">
+          <div class="content-card">
+            <div class="card-header">
+              <div>
+                <span class="badge-pill">RNY3 Universal Packer (Q4 &amp; 1.58-bit)</span>
+                <h2 class="section-title">Convert any base model format to .rny</h2>
+                <p class="section-desc">
+                  Pull directly from HuggingFace or convert <span class="mono">.safetensors</span>, PyTorch <span class="mono">.pt/.pth/.bin</span>,
+                  <span class="mono">.gguf</span>, <span class="mono">.onnx</span>, or Runy presets into aligned <span class="mono">RNY3</span> with embedded BPE tokenizer.
+                </p>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="form-field">
+                <label>Conversion Mode</label>
+                <select class="select-input" id="convMode">
+                  <option value="hf">Pull &amp; Convert from HuggingFace Repo</option>
+                  <option value="file">From Local File / Directory (.safetensors / .pt / .gguf / .onnx)</option>
+                  <option value="preset:mini_test">Export Preset: mini_test</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Quantization Format</label>
+                <select class="select-input" id="convQuant">
+                  <option value="auto">Auto (Q4 Lossless for LLMs / 1.58b for BitNet)</option>
+                  <option value="q4">Q4_0 Lossless AVX2 (Qwen, Llama, SmolLM2, Gemma)</option>
+                  <option value="1.58b">1.58-bit Ternary LUT (BitNet / Ultra-Sparse)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>Input Path or HuggingFace Repo ID</label>
+                <input class="text-input" id="convInput" type="text" value="Qwen/Qwen2.5-0.5B-Instruct" placeholder="e.g. Qwen/Qwen2.5-0.5B-Instruct or models/model.gguf" />
+              </div>
+              <div class="form-field">
+                <label>Output .rny Path</label>
+                <input class="text-input" id="convOutput" type="text" value="models/qwen2.5-0.5b-instruct.rny" />
+              </div>
+              <div class="form-field">
+                <label>Hot-L3 Pinned Layers (24 MB Cache Budget)</label>
+                <input class="text-input" id="convHotLayers" type="number" value="2" min="0" max="16" />
+              </div>
+            </div>
+
+            <div class="action-row">
+              <button class="button-primary" id="btnConvertModel">Convert / Download to .rny</button>
+              <button class="button-secondary" id="btnLoadConverted" disabled>Load Converted Model</button>
+              <button class="button-secondary" id="btnRefreshHf">Scan Local HF Cache</button>
+            </div>
+
+            <!-- Live Hugging Face Download & Conversion Monitor -->
+            <div class="hf-progress-box hidden" id="hfProgressBox">
+              <div class="row-between" style="margin-bottom:8px;">
+                <span class="mono" id="hfProgressFile" style="font-size:12px;">Preparing...</span>
+                <span class="mono" id="hfProgressStats" style="font-size:12px;color:var(--muted);">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="hfProgressBar" style="width:0%;"></div>
+              </div>
+            </div>
+
+            <div class="code-block" id="convOutputLog">Ready. Select a HuggingFace repo ID, local file path, or preset to pack into 64-byte aligned RNY3 format.</div>
+
+            <!-- Direct Scanner of All Cached HuggingFace Models on Device -->
+            <div style="margin-top:20px;">
+              <div class="row-between" style="margin-bottom:10px;">
+                <span class="badge-pill">Local Hugging Face Cache</span>
+                <span class="mono" id="hfCacheDirLabel" style="font-size:12px;color:var(--muted);">Scanning...</span>
+              </div>
+              <div class="hf-cache-grid" id="hfLocalList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 3: Multi-Runtime x Multi-Model x Multi-Prompt Comparison Lab -->
+        <section class="view-panel content-view" id="panel-compare">
+          <div class="content-card">
+            <div class="card-header row-between">
+              <div>
+                <span class="badge-pill">Multi-Runtime · Multi-Model · Custom Prompts</span>
+                <h2 class="section-title">Runtime &amp; Model Comparison Lab</h2>
+                <p class="section-desc">
+                  Compare any models across <span class="mono">RUNNY</span>, <span class="mono">Ollama</span>, and <span class="mono">PyTorch CPU</span> on your own custom prompt suite — measuring both speed and actual output quality.
+                </p>
+              </div>
+              <div class="action-row" style="margin-top:0;">
+                <button class="button-secondary" id="btnRunQuick7B">Quick 7B Matrix</button>
+                <button class="button-primary" id="btnRunCompare">Run Prompt Suite</button>
+              </div>
+            </div>
+
+            <div class="compare-controls-box">
+              <div class="form-field">
+                <label>Select Runtimes &amp; Models to Compare</label>
+                <div class="target-chips-wrap" id="compareTargetsGrid"></div>
+              </div>
+              <div class="form-grid" style="margin-top:12px;">
+                <div class="form-field" style="grid-column: 1 / -1;">
+                  <label>Prompts Suite (one prompt per line)</label>
+                  <textarea class="text-input" id="comparePromptsInput" rows="3" style="height:auto;padding:10px 12px;font-family:var(--font-mono);font-size:12.5px;width:100%;">What is the capital of Egypt? Answer in one short sentence.
+ما هي عاصمة مصر؟ أجب بجملة واحدة.
+Write a 3-line Python function to compute Fibonacci numbers.</textarea>
+                </div>
+                <div class="form-field">
+                  <label>Max Tokens per Prompt</label>
+                  <input class="text-input" id="compareMaxTokens" type="number" value="48" min="8" max="256" />
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table class="compare-table" id="compareTable">
+                <thead>
+                  <tr>
+                    <th>Runtime</th>
+                    <th>Model / Mode</th>
+                    <th>Metric / RAM</th>
+                    <th>ms / tok</th>
+                    <th>tok / s</th>
+                  </tr>
+                </thead>
+                <tbody id="compareTbody">
+                  <tr>
+                    <td colspan="5" class="muted-cell">Select runtimes/models above and click "Run Prompt Suite" or "Quick 7B Matrix".</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div id="comparePerPromptWrap" class="hidden" style="margin-top:20px;">
+              <div class="sidebar-section-label" style="padding-left:0;margin-bottom:8px;">Per-Prompt Side-by-Side Outputs</div>
+              <div id="comparePerPromptList" class="per-prompt-list"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PANEL 4: Workspace File & Tool Inspector -->
+        <section class="view-panel content-view" id="panel-viewer">
+          <div class="content-card">
+            <div class="card-header row-between">
+              <div>
+                <span class="badge-pill">Workspace Inspector</span>
+                <h2 class="section-title" id="viewerTitle">Select a file or tool from the sidebar</h2>
+              </div>
+              <div class="action-row" style="margin-top:0;">
+                <button class="button-secondary" id="btnGrepQuick">Run Grep</button>
+              </div>
+            </div>
+            <div class="code-block viewer-code" id="viewerContent">Click any workspace file, .rny artifact, or builtin tool in the left sidebar to inspect it.</div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Collapsible Bottom Terminal Drawer -->
+      <div class="terminal-drawer hidden" id="terminalDrawer">
+        <div class="terminal-head">
+          <div class="terminal-title">
+            <span class="terminal-dot"></span>
+            <span>Terminal · PowerShell / RUNNY CLI</span>
+          </div>
+          <div class="terminal-actions">
+            <button class="button-ghost-sm" id="btnClearTerm">Clear</button>
+            <button class="button-ghost-sm" id="btnCloseTerm">Hide</button>
+          </div>
+        </div>
+        <div class="terminal-output" id="termOutput">RUNNY Terminal ready. Try: .\target\release\runny.exe inspect models/mini_test.rny</div>
+        <div class="terminal-input-row">
+          <span class="mono prompt-ps">PS&gt;</span>
+          <input class="terminal-input" id="termInput" type="text" placeholder="Enter PowerShell or runny command..." />
+          <button class="button-secondary sm" id="btnRunTerm">Execute</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Architecture & CLI Modal (opened via CLI & Arch / Settings) -->
+  <div class="modal-overlay hidden" id="docsModal" role="dialog" aria-modal="true" aria-labelledby="docsModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <span class="badge-pill">Runy Runtime Architecture</span>
+          <h2 class="section-title" id="docsModalTitle" style="margin-top:8px;">Engineered around the memory wall</h2>
+        </div>
+        <button class="icon-btn" id="btnCloseDocs" aria-label="Close">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="modal-grid-3">
+        <div class="arch-card">
+          <span class="badge-pill">Kernel</span>
+          <h3>AVX2 VPSHUFB LUTs</h3>
+          <p>Zero floating-point or integer multiplications. Pair-base-3 ternary nibbles look up precomputed sums directly inside 256-bit YMM registers.</p>
+        </div>
+        <div class="arch-card">
+          <span class="badge-pill">Memory</span>
+          <h3>L3 Hot-Core Pinning</h3>
+          <p>Keeps routers, early attention layers, and shared weights inside the 24 MB L3 cache while streaming cold experts via non-temporal hints.</p>
+        </div>
+        <div class="arch-card">
+          <span class="badge-pill">Decoding</span>
+          <h3>Batch-16 Verification</h3>
+          <p>Reads DRAM weights once to verify up to 16 speculative candidate tokens simultaneously with adaptive early-exit depth gating.</p>
+        </div>
+      </div>
+      <div style="margin-top:20px;">
+        <div class="sidebar-section-label" style="padding-left:0;">RUNNY CLI Quick Reference</div>
+        <div class="code-block" style="margin-top:8px;">.\target\release\runny.exe convert model.safetensors -o models\7b.rny
+.\target\release\runny.exe inspect models\mini_test.rny
+.\target\release\runny.exe run models\mini_test.rny -p "Explain cache locality"
+.\target\release\runny.exe compare
+.\target\release\runny.exe terminal
+.\target\release\runny.exe serve --port 8420</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

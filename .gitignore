@@ -1,0 +1,12 @@
+/target/
+models/*.rny
+models/*.pt
+models/*.pth
+models/*.bin
+models/*.safetensors
+models/*.gguf
+models/*.onnx
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

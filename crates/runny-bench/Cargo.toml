@@ -1,0 +1,8 @@
+[package]
+name = "runny-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+runny-lut = { path = "../runny-lut" }
+runny-engine = { path = "../runny-engine" }
