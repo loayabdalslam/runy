@@ -8,9 +8,11 @@ use std::path::Path;
 pub const MAGIC_V1: [u8; 4] = *b"RNY1";
 pub const MAGIC_V2: [u8; 4] = *b"RNY2";
 pub const MAGIC_V3: [u8; 4] = *b"RNY3";
+pub const MAGIC_V4: [u8; 4] = *b"RNY4";
 pub const VERSION_1: u32 = 1;
 pub const VERSION_2: u32 = 2;
 pub const VERSION_3: u32 = 3;
+pub const VERSION_4: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -57,6 +59,9 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
     pub bos_token_id: u32,
     pub eos_token_id: u32,
+    pub embed_mul: f32,
+    pub rope_theta_local: f32,
+    pub global_rope_period: usize,
 }
 
 impl ModelConfig {
@@ -80,6 +85,9 @@ impl ModelConfig {
             tie_word_embeddings: false,
             bos_token_id: 1,
             eos_token_id: 2,
+            embed_mul: 1.0,
+            rope_theta_local: 0.0,
+            global_rope_period: 0,
         }
     }
 
@@ -103,6 +111,9 @@ impl ModelConfig {
             tie_word_embeddings: false,
             bos_token_id: 1,
             eos_token_id: 2,
+            embed_mul: 1.0,
+            rope_theta_local: 0.0,
+            global_rope_period: 0,
         }
     }
 
@@ -126,6 +137,9 @@ impl ModelConfig {
             tie_word_embeddings: false,
             bos_token_id: 1,
             eos_token_id: 2,
+            embed_mul: 1.0,
+            rope_theta_local: 0.0,
+            global_rope_period: 0,
         }
     }
 
@@ -214,8 +228,8 @@ pub fn write_rny_v3<P: AsRef<Path>>(
     tensors: &[RnyWriteTensor<'_>],
 ) -> io::Result<()> {
     let mut f = File::create(path)?;
-    f.write_all(&MAGIC_V3)?;
-    f.write_all(&VERSION_3.to_le_bytes())?;
+    f.write_all(&MAGIC_V4)?;
+    f.write_all(&VERSION_4.to_le_bytes())?;
     let fields: [u32; 11] = [
         config.vocab_size as u32,
         config.d_model as u32,
@@ -239,6 +253,10 @@ pub fn write_rny_v3<P: AsRef<Path>>(
     f.write_all(&config.rms_eps.to_le_bytes())?;
     f.write_all(&config.bos_token_id.to_le_bytes())?;
     f.write_all(&config.eos_token_id.to_le_bytes())?;
+    // V4 Gemma / dual-RoPE fields
+    f.write_all(&config.embed_mul.to_le_bytes())?;
+    f.write_all(&config.rope_theta_local.to_le_bytes())?;
+    f.write_all(&(config.global_rope_period as u32).to_le_bytes())?;
 
     let src_b = source_format.as_bytes();
     f.write_all(&(src_b.len() as u16).to_le_bytes())?;
@@ -351,14 +369,14 @@ fn read_f32(f: &mut File) -> io::Result<f32> {
 fn read_header_internal(f: &mut File) -> io::Result<(RnyFileHeader, Vec<TensorDesc>, u64)> {
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)?;
-    if magic != MAGIC_V1 && magic != MAGIC_V2 && magic != MAGIC_V3 {
+    if magic != MAGIC_V1 && magic != MAGIC_V2 && magic != MAGIC_V3 && magic != MAGIC_V4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Invalid RNY magic (expected RNY1, RNY2, or RNY3)",
+            "Invalid RNY magic (expected RNY1..RNY4)",
         ));
     }
     let version = read_u32(f)?;
-    if version != VERSION_1 && version != VERSION_2 && version != VERSION_3 {
+    if !(VERSION_1..=VERSION_4).contains(&version) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Unsupported RNY version",
@@ -378,24 +396,38 @@ fn read_header_internal(f: &mut File) -> io::Result<(RnyFileHeader, Vec<TensorDe
     let min_exit_layer = read_u32(f)? as usize;
     let early_exit_confidence = read_f32(f)?;
 
-    let (activation, tie_word_embeddings, rope_theta, rms_eps, bos_token_id, eos_token_id) =
-        if version >= VERSION_3 {
-            let mut flags = [0u8; 2];
-            f.read_exact(&mut flags)?;
-            let act = match flags[0] {
-                1 => ActivationKind::SiLU,
-                2 => ActivationKind::GeLU,
-                _ => ActivationKind::ReLU2,
-            };
-            let tie = flags[1] != 0;
-            let theta = read_f32(f)?;
-            let eps = read_f32(f)?;
-            let bos = read_u32(f)?;
-            let eos = read_u32(f)?;
-            (act, tie, theta, eps, bos, eos)
-        } else {
-            (ActivationKind::ReLU2, false, 10_000.0, 1e-5, 1, 2)
+    let (
+        activation,
+        tie_word_embeddings,
+        rope_theta,
+        rms_eps,
+        bos_token_id,
+        eos_token_id,
+        embed_mul,
+        rope_theta_local,
+        global_rope_period,
+    ) = if version >= VERSION_3 {
+        let mut flags = [0u8; 2];
+        f.read_exact(&mut flags)?;
+        let act = match flags[0] {
+            1 => ActivationKind::SiLU,
+            2 => ActivationKind::GeLU,
+            _ => ActivationKind::ReLU2,
         };
+        let tie = flags[1] != 0;
+        let theta = read_f32(f)?;
+        let eps = read_f32(f)?;
+        let bos = read_u32(f)?;
+        let eos = read_u32(f)?;
+        let (emul, rlocal, gperiod) = if version >= VERSION_4 {
+            (read_f32(f)?, read_f32(f)?, read_u32(f)? as usize)
+        } else {
+            (1.0, 0.0, 0)
+        };
+        (act, tie, theta, eps, bos, eos, emul, rlocal, gperiod)
+    } else {
+        (ActivationKind::ReLU2, false, 10_000.0, 1e-5, 1, 2, 1.0, 0.0, 0)
+    };
 
     let (source_format, vocab, merges) = if version >= VERSION_2 {
         let slen = read_u16(f)? as usize;
@@ -509,6 +541,9 @@ fn read_header_internal(f: &mut File) -> io::Result<(RnyFileHeader, Vec<TensorDe
         tie_word_embeddings,
         bos_token_id,
         eos_token_id,
+        embed_mul,
+        rope_theta_local,
+        global_rope_period,
     };
 
     Ok((
@@ -596,7 +631,7 @@ mod tests {
 
         let loaded = read_rny_file(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.header.version, VERSION_3);
+        assert_eq!(loaded.header.version, VERSION_4);
         assert_eq!(loaded.header.vocab, vocab);
         assert_eq!(loaded.header.merges, merges);
         let (d0, b0) = loaded.tensor_bytes("layer0.attn.wq").unwrap();

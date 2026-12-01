@@ -1,6 +1,6 @@
 //! Pure-Rust HTTP/1.1 + SSE server powering the RUNNY Antigravity/Gemini Studio UI.
 
-use crate::model::{run_speculative_decode, EngineState, SparseMoEModel};
+use crate::model::{run_speculative_decode_streaming, EngineState, SparseMoEModel};
 use crate::pool::PCorePool;
 use crate::tools::{
     json_escape, tool_edit_file, tool_grep_search, tool_inspect_rny, tool_list_files,
@@ -359,8 +359,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
         let quant = json_get_str(&body, "quant").unwrap_or_else(|| "auto".to_string());
         let hot_layers = json_get_usize(&body, "hot_layers", 2);
 
+        let _ = stream.set_nodelay(true);
         let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        if stream.write_all(sse_hdr.as_bytes()).is_err() {
+        if stream.write_all(sse_hdr.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
 
@@ -628,8 +629,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
         let agent_tools = json_get_bool(&body, "agent_tools", true);
         let high_accept_sim = json_get_bool(&body, "high_accept_sim", true);
 
+        let _ = stream.set_nodelay(true);
         let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        if stream.write_all(sse_hdr.as_bytes()).is_err() {
+        if stream.write_all(sse_hdr.as_bytes()).is_err() || stream.flush().is_err() {
             return;
         }
 
@@ -689,8 +691,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
             "{\"stage\":\"edit\",\"label\":\"EDIT\",\"detail\":\"Running RUNNY 1.58-bit speculative forward pass\"}",
         );
 
-        // Execute real inference on the active loaded model.
-        let (decoded_tokens, tel) = {
+        // Execute real inference and stream every generated token live over SSE.
+        let mut tok_idx = 0usize;
+        let tel = {
             let mut guard = session.lock().unwrap();
             let RuntimeSession {
                 pool,
@@ -698,9 +701,10 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
                 state,
                 ..
             } = &mut *guard;
-            let prompt_ids = model.encode_prompt(&prompt);
+            let model_ref: &SparseMoEModel = &*model;
+            let prompt_ids = model_ref.encode_prompt(&prompt);
             // For dense Q4 models with huge vocabularies (e.g. 151k), M=1 avoids 151k-row speculative lm_head overhead on open Q&A.
-            let draft_len = if !model.is_synthetic && model.lm_head.is_q4() {
+            let draft_len = if !model_ref.is_synthetic && model_ref.lm_head.is_q4() {
                 0
             } else if speculative {
                 15
@@ -708,17 +712,17 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
                 0
             };
             // Never run synthetic oracle on real trained models (keeps inference 100% lossless).
-            let use_oracle = model.is_synthetic && speculative && high_accept_sim;
-            let ee_thresh = if model.is_synthetic && early_exit {
+            let use_oracle = model_ref.is_synthetic && speculative && high_accept_sim;
+            let ee_thresh = if model_ref.is_synthetic && early_exit {
                 10.0
             } else if early_exit {
                 0.02
             } else {
                 0.0
             };
-            let (gen_ids, tel) = run_speculative_decode(
+            let (_gen_ids, tel) = run_speculative_decode_streaming(
                 pool,
-                model,
+                model_ref,
                 state,
                 &prompt_ids,
                 max_tokens,
@@ -726,26 +730,25 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
                 ee_thresh,
                 use_oracle,
                 fast_i6,
+                |tok_id| {
+                    let txt = model_ref.decode_token(tok_id);
+                    let ok = send_sse_event(
+                        &mut stream,
+                        "token",
+                        &format!(
+                            "{{\"index\":{},\"id\":{},\"text\":\"{}\"}}",
+                            tok_idx,
+                            tok_id,
+                            json_escape(&txt)
+                        ),
+                    )
+                    .is_ok();
+                    tok_idx += 1;
+                    ok
+                },
             );
-            let texts: Vec<(u32, String)> = gen_ids
-                .iter()
-                .map(|&id| (id, model.decode_token(id)))
-                .collect();
-            (texts, tel)
+            tel
         };
-
-        for (i, (id, txt)) in decoded_tokens.iter().enumerate() {
-            let _ = send_sse_event(
-                &mut stream,
-                "token",
-                &format!(
-                    "{{\"index\":{},\"id\":{},\"text\":\"{}\"}}",
-                    i,
-                    id,
-                    json_escape(txt)
-                ),
-            );
-        }
 
         let ms_per_pass = (tel.elapsed_secs / tel.forward_passes.max(1) as f64) * 1000.0;
         let _ = send_sse_event(

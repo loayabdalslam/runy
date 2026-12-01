@@ -1,4 +1,4 @@
-//! HuggingFace ByteLevel BPE Tokenizer in pure Rust.
+//! HuggingFace ByteLevel BPE + SentencePiece (Gemma / Llama) Tokenizer in pure Rust.
 
 use std::collections::HashMap;
 
@@ -7,6 +7,7 @@ pub struct BpeTokenizer {
     pub token_to_id: HashMap<String, u32>,
     pub merge_ranks: HashMap<(String, String), usize>,
     pub special_tokens: Vec<(String, u32)>,
+    pub is_sentencepiece: bool,
     byte_to_char: [char; 256],
     char_to_byte: HashMap<char, u8>,
 }
@@ -49,12 +50,16 @@ impl BpeTokenizer {
             let id = idx as u32;
             token_to_id.insert(tok.clone(), id);
             if (tok.starts_with("<|") && tok.ends_with("|>"))
-                || (tok.starts_with('<') && tok.ends_with('>') && tok.len() >= 3)
+                || tok == "<start_of_turn>"
+                || tok == "<end_of_turn>"
+                || tok == "<bos>"
+                || tok == "<eos>"
+                || tok == "<s>"
+                || tok == "</s>"
             {
                 special_tokens.push((tok.clone(), id));
             }
         }
-        // Match longest special tokens first.
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         let mut merge_ranks = HashMap::with_capacity(merges.len());
@@ -64,11 +69,15 @@ impl BpeTokenizer {
             }
         }
 
+        let is_sentencepiece = token_to_id.contains_key("<start_of_turn>")
+            || vocab.iter().take(4096).any(|t| t.starts_with('\u{2581}'));
+
         Self {
             vocab,
             token_to_id,
             merge_ranks,
             special_tokens,
+            is_sentencepiece,
             byte_to_char,
             char_to_byte,
         }
@@ -79,21 +88,72 @@ impl BpeTokenizer {
             && self.token_to_id.contains_key("<|im_end|>")
     }
 
+    pub fn has_gemma_turns(&self) -> bool {
+        self.token_to_id.contains_key("<start_of_turn>")
+            && self.token_to_id.contains_key("<end_of_turn>")
+    }
+
     pub fn format_chat_prompt(&self, user_prompt: &str) -> String {
         if self.has_chatml() {
             format!(
                 "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
             )
+        } else if self.has_gemma_turns() {
+            let bos = if self.token_to_id.contains_key("<bos>") {
+                "<bos>"
+            } else {
+                ""
+            };
+            format!("{bos}<start_of_turn>user\n{user_prompt}<end_of_turn>\n<start_of_turn>model\n")
         } else {
             user_prompt.to_string()
         }
+    }
+
+    fn sp_encode_piece(&self, piece: &str) -> Vec<u32> {
+        // SentencePiece replaces space ' ' with U+2581 '▁'
+        let norm = piece.replace(' ', "\u{2581}");
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while idx < norm.len() {
+            // Find longest matching token in vocab starting at `idx`.
+            let mut matched = None;
+            let rest = &norm[idx..];
+            // Cap scan length to max reasonable token byte len (48 bytes).
+            let max_end = rest
+                .char_indices()
+                .map(|(i, c)| i + c.len_utf8())
+                .take_while(|&end| end <= 48)
+                .collect::<Vec<_>>();
+            for &end in max_end.iter().rev() {
+                let sub = &rest[..end];
+                if let Some(&id) = self.token_to_id.get(sub) {
+                    matched = Some((end, id));
+                    break;
+                }
+            }
+            if let Some((len, id)) = matched {
+                out.push(id);
+                idx += len;
+            } else {
+                // Byte-level <0xXX> fallback
+                let ch = rest.chars().next().unwrap();
+                for &b in ch.to_string().as_bytes() {
+                    let hex = format!("<0x{b:02X}>");
+                    if let Some(&id) = self.token_to_id.get(&hex) {
+                        out.push(id);
+                    }
+                }
+                idx += ch.len_utf8();
+            }
+        }
+        out
     }
 
     fn bpe_encode_piece(&self, piece: &str) -> Vec<u32> {
         if piece.is_empty() {
             return Vec::new();
         }
-        // Encode raw UTF-8 bytes into GPT-2 ByteLevel unicode symbols.
         let mut word: Vec<String> = piece
             .as_bytes()
             .iter()
@@ -129,7 +189,6 @@ impl BpeTokenizer {
             if let Some(&id) = self.token_to_id.get(&sym) {
                 out.push(id);
             } else {
-                // Byte-level fallback if symbol wasn't merged in vocab.
                 for ch in sym.chars() {
                     let s = ch.to_string();
                     if let Some(&id) = self.token_to_id.get(&s) {
@@ -148,7 +207,6 @@ impl BpeTokenizer {
         let mut ids = Vec::new();
         let mut rest = text;
         while !rest.is_empty() {
-            // Check if a special token matches at current prefix.
             let mut matched_special = None;
             for (sp, id) in &self.special_tokens {
                 if rest.starts_with(sp) {
@@ -162,7 +220,6 @@ impl BpeTokenizer {
                 continue;
             }
 
-            // Advance up to the next special token or end.
             let next_sp = self
                 .special_tokens
                 .iter()
@@ -172,20 +229,23 @@ impl BpeTokenizer {
             let chunk = &rest[..next_sp];
             rest = &rest[next_sp..];
 
-            // Pre-tokenize into GPT-2 style chunks (keeping leading space with following word).
-            let mut start = 0usize;
-            let bytes = chunk.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                // Split before spaces when preceded by non-space, or on newlines.
-                if i > start && (bytes[i] == b' ' || bytes[i] == b'\n') && bytes[i - 1] != b' ' {
-                    ids.extend(self.bpe_encode_piece(&chunk[start..i]));
-                    start = i;
+            if self.is_sentencepiece {
+                ids.extend(self.sp_encode_piece(chunk));
+            } else {
+                let mut start = 0usize;
+                let bytes = chunk.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if i > start && (bytes[i] == b' ' || bytes[i] == b'\n') && bytes[i - 1] != b' '
+                    {
+                        ids.extend(self.bpe_encode_piece(&chunk[start..i]));
+                        start = i;
+                    }
+                    i += 1;
                 }
-                i += 1;
-            }
-            if start < chunk.len() {
-                ids.extend(self.bpe_encode_piece(&chunk[start..]));
+                if start < chunk.len() {
+                    ids.extend(self.bpe_encode_piece(&chunk[start..]));
+                }
             }
         }
         ids
@@ -197,8 +257,24 @@ impl BpeTokenizer {
             return String::new();
         }
         let tok = &self.vocab[idx];
-        if (tok.starts_with("<|") && tok.ends_with("|>")) || tok == "<s>" || tok == "</s>" {
+        if (tok.starts_with("<|") && tok.ends_with("|>"))
+            || tok == "<s>"
+            || tok == "</s>"
+            || tok == "<bos>"
+            || tok == "<eos>"
+            || tok == "<pad>"
+            || tok == "<start_of_turn>"
+            || tok == "<end_of_turn>"
+        {
             return String::new();
+        }
+        if self.is_sentencepiece {
+            if tok.starts_with("<0x") && tok.ends_with('>') && tok.len() == 6 {
+                if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                    return String::from_utf8_lossy(&[b]).into_owned();
+                }
+            }
+            return tok.replace('\u{2581}', " ");
         }
         if !self.merge_ranks.is_empty() {
             let mut bytes = Vec::with_capacity(tok.len());
@@ -245,7 +321,6 @@ mod tests {
             "Ġwor l".to_string(),
             "Ġworl d".to_string(),
         ];
-        // Add intermediate merge targets to vocab
         let mut full_vocab = vocab;
         for sym in ["ll", "Ġw", "Ġwo", "Ġwor", "Ġworl"] {
             full_vocab.push(sym.to_string());
@@ -255,5 +330,24 @@ mod tests {
         assert_eq!(ids[0], 11);
         let decoded: String = ids.iter().map(|&id| tok.decode_token(id)).collect();
         assert_eq!(decoded, "hello world");
+    }
+
+    #[test]
+    fn test_sentencepiece_gemma_roundtrip() {
+        let vocab = vec![
+            "<pad>".to_string(),
+            "<eos>".to_string(),
+            "<bos>".to_string(),
+            "<start_of_turn>".to_string(),
+            "<end_of_turn>".to_string(),
+            "Hello".to_string(),
+            "\u{2581}world".to_string(),
+        ];
+        let tok = BpeTokenizer::new(vocab, Vec::new());
+        assert!(tok.is_sentencepiece);
+        let ids = tok.encode("<bos>Hello world");
+        assert_eq!(ids, vec![2, 5, 6]);
+        let decoded: String = ids.iter().map(|&id| tok.decode_token(id)).collect();
+        assert_eq!(decoded, "Hello world");
     }
 }

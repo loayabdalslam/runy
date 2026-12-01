@@ -387,8 +387,25 @@ const AVATAR_SVG = `
     <path fill="#f54e00" d="M11 8.8l5.4 2.1-5.4 2.1z"/>
   </svg>
 `;
+const SEND_ICON = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>`;
+const STOP_ICON = `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
+
+let activeStreamController = null;
+
+function setGeneratingState(isGenerating) {
+  const btn = $('btnSendPrompt');
+  btn.classList.toggle('is-stop', isGenerating);
+  btn.innerHTML = isGenerating ? STOP_ICON : SEND_ICON;
+  btn.title = isGenerating ? 'Stop generation' : 'Run prompt';
+  btn.setAttribute('aria-label', isGenerating ? 'Stop generation' : 'Run prompt');
+}
 
 async function sendPrompt() {
+  if (activeStreamController) {
+    activeStreamController.abort();
+    return;
+  }
+
   const promptText = $('promptInput').value.trim();
   if (!promptText) return;
   $('promptInput').value = '';
@@ -420,7 +437,7 @@ async function sendPrompt() {
           <span class="badge-pill" data-badge>Running</span>
         </div>
         <div class="agent-timeline"></div>
-        <div class="msg-body mono"></div>
+        <div class="msg-body is-streaming"></div>
         <div class="metrics-bar"></div>
       </div>
     </div>
@@ -433,15 +450,18 @@ async function sendPrompt() {
   const metricsEl = botRow.querySelector('.metrics-bar');
   const liveBadge = botRow.querySelector('[data-badge]');
 
-  $('btnSendPrompt').disabled = true;
+  activeStreamController = new AbortController();
+  setGeneratingState(true);
+  let streamedTokens = 0;
 
   try {
     const resp = await fetch('/api/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: activeStreamController.signal,
       body: JSON.stringify({
         prompt: promptText,
-        max_tokens: 64,
+        max_tokens: 128,
         speculative: $('chkSpec').checked,
         early_exit: $('chkEarlyExit').checked,
         fast_i6: $('chkFastI6').checked,
@@ -483,8 +503,11 @@ async function sendPrompt() {
           box.textContent = `${data.tool}: ${JSON.stringify(data.result, null, 2).slice(0, 600)}`;
           timelineEl.appendChild(box);
         } else if (ev === 'token') {
+          streamedTokens += 1;
           bodyEl.textContent += data.text;
+          liveBadge.textContent = `Streaming · ${streamedTokens} tok`;
         } else if (ev === 'stats') {
+          bodyEl.classList.remove('is-streaming');
           metricsEl.innerHTML = `
             <span>Speed: <strong>${data.tok_per_sec} tok/s</strong></span>
             <span>Pass: <strong>${data.ms_per_pass} ms</strong></span>
@@ -494,16 +517,24 @@ async function sendPrompt() {
           `;
           liveBadge.textContent = `${data.tok_per_sec} tok/s`;
           liveBadge.className = 'badge-pill badge-success';
+        } else if (ev === 'done') {
+          bodyEl.classList.remove('is-streaming');
         }
         streamEl.scrollTop = streamEl.scrollHeight;
       }
     }
   } catch (err) {
-    bodyEl.textContent = `Error: ${err}`;
-    liveBadge.textContent = 'Error';
-    liveBadge.className = 'badge-pill badge-error';
+    if (err.name === 'AbortError') {
+      liveBadge.textContent = `Stopped (${streamedTokens} tok)`;
+    } else {
+      bodyEl.textContent = `Error: ${err}`;
+      liveBadge.textContent = 'Error';
+      liveBadge.className = 'badge-pill badge-error';
+    }
   } finally {
-    $('btnSendPrompt').disabled = false;
+    bodyEl.classList.remove('is-streaming');
+    activeStreamController = null;
+    setGeneratingState(false);
   }
 }
 
@@ -648,16 +679,44 @@ async function refreshHfLocal() {
     const hfGrid = $('hfLocalList');
     if (hfGrid) {
       hfGrid.innerHTML = '';
-      const hfModels = data.hf_models || [];
-      if (hfModels.length === 0) {
-        hfGrid.innerHTML = '<div style="font-size:13px;color:var(--muted);">No Hugging Face models cached yet. Enter a Repo ID above to download and monitor live.</div>';
+      const hfModels = (data.hf_models || []).filter((m) => m.has_weights !== false);
+      const ollamaList = data.ollama_details || [];
+      if (hfModels.length === 0 && ollamaList.length === 0) {
+        hfGrid.innerHTML = '<div style="font-size:13px;color:var(--muted);">No Hugging Face or Ollama weights found yet. Enter a Repo ID above to download and monitor live.</div>';
       }
+      ollamaList.forEach((om) => {
+        const card = document.createElement('div');
+        card.className = 'hf-card';
+        card.innerHTML = `
+          <div class="hf-card-title">${escapeHtml(om.target)}</div>
+          <div class="hf-card-meta">ollama-gguf · ${om.size_mb} MB</div>
+          <div class="action-row" style="margin-top:4px;gap:6px;">
+            <button class="button-secondary sm btn-hf-convert">${om.rny_path ? 'Re-pack .rny' : 'Convert to .rny'}</button>
+            ${om.rny_path ? `<button class="button-primary sm btn-hf-load" style="height:28px;padding:4px 10px;font-size:12px;">Load .rny</button>` : ''}
+          </div>
+        `;
+        card.querySelector('.btn-hf-convert').onclick = () => {
+          $('convMode').value = 'file';
+          $('convInput').value = om.target;
+          const slug = om.name.replace(/[:/]/g, '-').toLowerCase();
+          $('convOutput').value = `models/${slug}.rny`;
+          $('btnConvertModel').click();
+        };
+        const loadBtn = card.querySelector('.btn-hf-load');
+        if (loadBtn) {
+          loadBtn.onclick = async () => {
+            await loadModel(om.rny_path);
+            switchTab('chat');
+          };
+        }
+        hfGrid.appendChild(card);
+      });
       hfModels.forEach((m) => {
         const card = document.createElement('div');
         card.className = 'hf-card';
         card.innerHTML = `
           <div class="hf-card-title">${escapeHtml(m.repo_id)}</div>
-          <div class="hf-card-meta">${escapeHtml(m.arch)} · ${m.n_layers}L · h=${m.hidden_size} · ${m.size_mb} MB</div>
+          <div class="hf-card-meta">${escapeHtml(m.arch)} · ${m.n_layers}L · h=${m.hidden_size} · ${m.size_mb} MB (${escapeHtml(m.source_note || 'ready')})</div>
           <div class="action-row" style="margin-top:4px;gap:6px;">
             <button class="button-secondary sm btn-hf-convert">${m.rny_path ? 'Re-pack .rny' : 'Convert to .rny'}</button>
             ${m.rny_path ? `<button class="button-primary sm btn-hf-load" style="height:28px;padding:4px 10px;font-size:12px;">Load .rny</button>` : ''}

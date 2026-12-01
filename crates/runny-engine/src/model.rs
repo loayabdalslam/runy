@@ -25,6 +25,10 @@ pub struct ExpertWeights {
 pub struct LayerWeights {
     pub norm_attn: Vec<f32>,
     pub norm_ffn: Vec<f32>,
+    pub post_attn_norm: Option<Vec<f32>>,
+    pub post_ffn_norm: Option<Vec<f32>>,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
     pub wq: WeightMatrix,
     pub wk: WeightMatrix,
     pub wv: WeightMatrix,
@@ -56,6 +60,7 @@ pub struct SparseMoEModel {
     pub lm_head: WeightMatrix,
     pub layers: Vec<LayerWeights>,
     pub rope: RopeTable,
+    pub rope_local: Option<RopeTable>,
     pub is_synthetic: bool,
 }
 
@@ -109,6 +114,10 @@ impl SparseMoEModel {
             layers.push(LayerWeights {
                 norm_attn: vec![1.0f32; d],
                 norm_ffn: vec![1.0f32; d],
+                post_attn_norm: None,
+                post_ffn_norm: None,
+                q_norm: None,
+                k_norm: None,
                 wq: WeightMatrix::Ternary158 {
                     mat: PackedTernaryMatrix::from_seed(q_dim, d, base_seed + 11),
                     scale: 1.0,
@@ -148,6 +157,7 @@ impl SparseMoEModel {
 
         Self {
             rope: RopeTable::new(config.head_dim, max_seq, config.rope_theta),
+            rope_local: None,
             config,
             source_format: "synthetic-rny".to_string(),
             tokenizer: BpeTokenizer::new(Vec::new(), Vec::new()),
@@ -258,6 +268,10 @@ impl SparseMoEModel {
             let base_seed = ((l as u64) + 1) * 1_000_003;
             let norm_attn = load_f32_vec(&format!("layers.{l}.norm_attn"), d, 1.0);
             let norm_ffn = load_f32_vec(&format!("layers.{l}.norm_ffn"), d, 1.0);
+            let post_attn_norm = load_f32_opt(&format!("layers.{l}.post_attn_norm"));
+            let post_ffn_norm = load_f32_opt(&format!("layers.{l}.post_ffn_norm"));
+            let q_norm = load_f32_opt(&format!("layers.{l}.attn.q_norm"));
+            let k_norm = load_f32_opt(&format!("layers.{l}.attn.k_norm"));
             let (wq, hot_q) = load_weight(&format!("layers.{l}.attn.wq"), q_dim, d, base_seed + 11);
             let (wk, _) = load_weight(&format!("layers.{l}.attn.wk"), kv_dim, d, base_seed + 12);
             let (wv, _) = load_weight(&format!("layers.{l}.attn.wv"), kv_dim, d, base_seed + 13);
@@ -313,6 +327,10 @@ impl SparseMoEModel {
             layers.push(LayerWeights {
                 norm_attn,
                 norm_ffn,
+                post_attn_norm,
+                post_ffn_norm,
+                q_norm,
+                k_norm,
                 wq,
                 wk,
                 wv,
@@ -332,8 +350,15 @@ impl SparseMoEModel {
         let tokenizer = BpeTokenizer::new(loaded.header.vocab, loaded.header.merges);
         let is_synthetic = loaded.header.source_format.starts_with("preset:");
 
+        let rope_local = if cfg.rope_theta_local > 0.0 {
+            Some(RopeTable::new(cfg.head_dim, max_seq, cfg.rope_theta_local))
+        } else {
+            None
+        };
+
         Ok(Self {
             rope: RopeTable::new(cfg.head_dim, max_seq, cfg.rope_theta),
+            rope_local,
             config: cfg,
             source_format: loaded.header.source_format,
             tokenizer,
@@ -501,16 +526,19 @@ pub fn forward_batch(
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
     let fallback_scale = 1.0f32 / (d as f32).sqrt();
 
-    // 1. Token embedding lookup (exact f32 if present, else i8).
+    // 1. Token embedding lookup (exact f32 if present, else i8) + optional embed_mul (sqrt(d) for Gemma).
+    let embed_mul = cfg.embed_mul;
     for (m, &tok) in tokens.iter().enumerate() {
         let tid = (tok as usize) % cfg.vocab_size;
         let dst = &mut state.hidden[m * d..(m + 1) * d];
         if let Some(ref ef) = model.embed_f32 {
-            dst.copy_from_slice(&ef[tid * d..(tid + 1) * d]);
+            for (o, &v) in dst.iter_mut().zip(ef[tid * d..(tid + 1) * d].iter()) {
+                *o = v * embed_mul;
+            }
         } else {
             let src = &model.embed_i8[tid * d..(tid + 1) * d];
             for (o, &v) in dst.iter_mut().zip(src.iter()) {
-                *o = (v as f32) * model.embed_scale;
+                *o = (v as f32) * model.embed_scale * embed_mul;
             }
         }
     }
@@ -575,13 +603,42 @@ pub fn forward_batch(
         add_bias_batch(&mut state.k_buf, layer.bk.as_deref(), m_tokens, kv_dim);
         add_bias_batch(&mut state.v_buf, layer.bv.as_deref(), m_tokens, kv_dim);
 
+        // Optional per-head Q/K RMSNorm (Gemma 3) before RoPE.
+        if let Some(ref qn) = layer.q_norm {
+            let mut tmp = vec![0.0f32; cfg.head_dim];
+            for m in 0..m_tokens {
+                for h in 0..cfg.n_heads {
+                    let s = m * q_dim + h * cfg.head_dim;
+                    rmsnorm(&state.q_buf[s..s + cfg.head_dim], qn, &mut tmp, cfg.rms_eps);
+                    state.q_buf[s..s + cfg.head_dim].copy_from_slice(&tmp);
+                }
+            }
+        }
+        if let Some(ref kn) = layer.k_norm {
+            let mut tmp = vec![0.0f32; cfg.head_dim];
+            for m in 0..m_tokens {
+                for h in 0..cfg.n_kv_heads {
+                    let s = m * kv_dim + h * cfg.head_dim;
+                    rmsnorm(&state.k_buf[s..s + cfg.head_dim], kn, &mut tmp, cfg.rms_eps);
+                    state.k_buf[s..s + cfg.head_dim].copy_from_slice(&tmp);
+                }
+            }
+        }
+
+        let use_local_rope = cfg.global_rope_period > 0 && ((l_idx + 1) % cfg.global_rope_period != 0);
+        let rope_tbl = if use_local_rope {
+            model.rope_local.as_ref().unwrap_or(&model.rope)
+        } else {
+            &model.rope
+        };
+
         for m in 0..m_tokens {
-            model.rope.apply(
+            rope_tbl.apply(
                 &mut state.q_buf[m * q_dim..(m + 1) * q_dim],
                 cfg.n_heads,
                 pos + m,
             );
-            model.rope.apply(
+            rope_tbl.apply(
                 &mut state.k_buf[m * kv_dim..(m + 1) * kv_dim],
                 cfg.n_kv_heads,
                 pos + m,
@@ -624,6 +681,14 @@ pub fn forward_batch(
             fast_i6,
             fallback_scale,
         );
+        if let Some(ref pan) = layer.post_attn_norm {
+            let mut normed = vec![0.0f32; d];
+            for m in 0..m_tokens {
+                let slice = &mut state.proj_out[m * d..(m + 1) * d];
+                rmsnorm(slice, pan, &mut normed, cfg.rms_eps);
+                slice.copy_from_slice(&normed);
+            }
+        }
         for (h, &p) in state.hidden[..m_tokens * d]
             .iter_mut()
             .zip(state.proj_out[..m_tokens * d].iter())
@@ -699,6 +764,14 @@ pub fn forward_batch(
                 fast_i6,
                 1.0 / (sdim as f32).sqrt(),
             );
+            if let Some(ref pfn) = layer.post_ffn_norm {
+                let mut normed = vec![0.0f32; d];
+                for m in 0..m_tokens {
+                    let slice = &mut state.ffn_out[m * d..(m + 1) * d];
+                    rmsnorm(slice, pfn, &mut normed, cfg.rms_eps);
+                    slice.copy_from_slice(&normed);
+                }
+            }
             for (h, &o) in state.hidden[..m_tokens * d]
                 .iter_mut()
                 .zip(state.ffn_out[..m_tokens * d].iter())
@@ -885,6 +958,35 @@ pub fn run_speculative_decode(
     simulate_perfect_draft_oracle: bool,
     fast_i6: bool,
 ) -> (Vec<u32>, DecodeTelemetry) {
+    run_speculative_decode_streaming(
+        pool,
+        model,
+        state,
+        prompt,
+        gen_tokens,
+        draft_len,
+        early_exit_delta_threshold,
+        simulate_perfect_draft_oracle,
+        fast_i6,
+        |_| true,
+    )
+}
+
+pub fn run_speculative_decode_streaming<F>(
+    pool: &PCorePool,
+    model: &SparseMoEModel,
+    state: &mut EngineState,
+    prompt: &[u32],
+    gen_tokens: usize,
+    draft_len: usize,
+    early_exit_delta_threshold: f32,
+    simulate_perfect_draft_oracle: bool,
+    fast_i6: bool,
+    mut on_token: F,
+) -> (Vec<u32>, DecodeTelemetry)
+where
+    F: FnMut(u32) -> bool,
+{
     let mut drafter = SuffixDrafter::new();
     let mut pos = 0usize;
 
@@ -900,9 +1002,14 @@ pub fn run_speculative_decode(
 
     let eos_id = model.config.eos_token_id;
     let im_end_id = model.tokenizer.token_to_id.get("<|im_end|>").copied();
+    let gemma_end_id = model.tokenizer.token_to_id.get("<end_of_turn>").copied();
+
+    let is_stop = |tok: u32| -> bool {
+        tok == eos_id || Some(tok) == im_end_id || Some(tok) == gemma_end_id
+    };
 
     let mut generated = Vec::with_capacity(gen_tokens + draft_len);
-    if !model.is_synthetic && (last_pred == eos_id || Some(last_pred) == im_end_id) {
+    if !model.is_synthetic && is_stop(last_pred) {
         return (
             generated,
             DecodeTelemetry {
@@ -918,12 +1025,13 @@ pub fn run_speculative_decode(
     }
     generated.push(last_pred);
     drafter.observe(last_pred);
+    let keep_going = on_token(last_pred);
 
     let mut passes = 0usize;
     let mut total_layers = 0usize;
     let start = Instant::now();
 
-    'decode: while generated.len() < gen_tokens {
+    'decode: while keep_going && generated.len() < gen_tokens {
         let cur_tok = *generated.last().unwrap();
         let draft = if simulate_perfect_draft_oracle {
             vec![cur_tok; draft_len]
@@ -958,11 +1066,14 @@ pub fn run_speculative_decode(
         };
 
         for &tok in &accepted {
-            if !model.is_synthetic && (tok == eos_id || Some(tok) == im_end_id) {
+            if !model.is_synthetic && is_stop(tok) {
                 break 'decode;
             }
             generated.push(tok);
             drafter.observe(tok);
+            if !on_token(tok) {
+                break 'decode;
+            }
             if generated.len() >= gen_tokens {
                 break 'decode;
             }
@@ -1008,5 +1119,32 @@ mod tests {
         );
         assert!(tel.tokens_generated >= 16);
         assert!(tel.tokens_per_sec > 0.0);
+    }
+
+    #[test]
+    fn test_streaming_decode_emits_and_stops_early() {
+        let pool = PCorePool::new();
+        let cfg = ModelConfig::mini_test();
+        let model = SparseMoEModel::new_synthetic(cfg.clone(), 256);
+        let mut state = EngineState::new(&cfg, 256, 16);
+        let mut streamed = Vec::new();
+        let (gen, tel) = run_speculative_decode_streaming(
+            &pool,
+            &model,
+            &mut state,
+            &[1, 2, 3, 4],
+            32,
+            3,
+            0.0,
+            false,
+            true,
+            |tok| {
+                streamed.push(tok);
+                streamed.len() < 5
+            },
+        );
+        assert_eq!(streamed.len(), 5);
+        assert_eq!(gen, streamed);
+        assert_eq!(tel.tokens_generated, 5);
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-RUNNY Hugging Face Local Scanner & Live Streaming Downloader + RNY3 Converter.
+RUNNY Hugging Face & Local Ollama Scanner + Live Streaming Downloader + RNY4 Converter.
 """
 
 from __future__ import annotations
@@ -60,6 +60,17 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
             if snap_dir is None:
                 continue
 
+            has_weights = any(
+                snap_dir.glob(pat)
+                for pat in ("*.safetensors", "*.gguf", "*.pt", "*.pth", "*.bin", "*.onnx")
+            )
+            # Check actual files inside snapshot (glob returns generator)
+            has_weights = any(
+                any(snap_dir.glob(pat))
+                for pat in ("*.safetensors", "*.gguf", "*.pt", "*.pth", "*.bin", "*.onnx")
+            )
+            ol_fallback = rny_convert.match_local_ollama_for_hf(repo_id)
+
             cfg_file = snap_dir / "config.json"
             arch = "unknown"
             hidden = 0
@@ -67,28 +78,30 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
             if cfg_file.exists():
                 try:
                     c = json.loads(cfg_file.read_text(encoding="utf-8"))
-                    arch = c.get("model_type") or (c.get("architectures") or ["unknown"])[0]
-                    hidden = int(c.get("hidden_size", 0))
-                    layers = int(c.get("num_hidden_layers", 0))
+                    tc = c.get("text_config", c)
+                    arch = tc.get("model_type") or c.get("model_type") or (c.get("architectures") or ["unknown"])[0]
+                    hidden = int(tc.get("hidden_size", 0))
+                    layers = int(tc.get("num_hidden_layers", 0))
                 except Exception:
                     pass
 
-            size_mb = round(dir_size_bytes(d) / (1024 * 1024), 1)
-            slug = repo_id.split("/")[-1].lower() + ".rny"
-            rny_match = existing_rny.get(slug)
-            if not rny_match:
-                for name, rel in existing_rny.items():
-                    if repo_id.split("/")[-1].lower() in name:
-                        rny_match = rel
-                        break
+            size_mb = round((ol_fallback.stat().st_size if (not has_weights and ol_fallback) else dir_size_bytes(d)) / (1024 * 1024), 1)
+            slug = repo_id.split("/")[-1].lower()
+            rny_match = existing_rny.get(f"{slug}.rny")
+            if not rny_match and "gemma-3-1b" in slug:
+                rny_match = existing_rny.get("gemma3-1b.rny")
+            elif not rny_match and "gemma-3-4b" in slug:
+                rny_match = existing_rny.get("gemma3-4b.rny")
 
             hf_models.append({
                 "repo_id": repo_id,
-                "snapshot_path": str(snap_dir),
+                "snapshot_path": str(ol_fallback) if (not has_weights and ol_fallback) else str(snap_dir),
                 "arch": arch,
                 "hidden_size": hidden,
                 "n_layers": layers,
                 "size_mb": size_mb,
+                "has_weights": bool(has_weights or ol_fallback),
+                "source_note": "ollama-gguf" if (not has_weights and ol_fallback) else ("ready" if has_weights else "config-only"),
                 "rny_path": rny_match,
             })
 
@@ -101,10 +114,21 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
             })
 
     ollama_models: List[str] = []
+    ollama_details: List[Dict[str, Any]] = []
     try:
         with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0) as resp:
             tags = json.loads(resp.read().decode("utf-8"))
-            ollama_models = [m["name"] for m in tags.get("models", [])]
+            for m in tags.get("models", []):
+                name = m["name"]
+                ollama_models.append(name)
+                blob = rny_convert.resolve_ollama_blob(name)
+                slug = name.replace(":", "-").replace("/", "-").lower() + ".rny"
+                ollama_details.append({
+                    "name": name,
+                    "target": f"ollama:{name}",
+                    "size_mb": round((blob.stat().st_size if blob else m.get("size", 0)) / (1024 * 1024), 1),
+                    "rny_path": existing_rny.get(slug),
+                })
     except Exception:
         pass
 
@@ -113,6 +137,7 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
         "hf_models": hf_models,
         "rny_files": rny_files,
         "ollama_models": ollama_models,
+        "ollama_details": ollama_details,
     }
 
 
@@ -121,12 +146,23 @@ def emit(obj: Dict[str, Any]) -> None:
 
 
 def download_and_convert(repo_id: str, out_path: Path, quant: str, hot_layers: int) -> None:
+    # Direct Ollama GGUF conversion (including gated Gemma 3 1B / 4B cached in Ollama)
+    ol_blob = rny_convert.resolve_ollama_blob(repo_id) if repo_id.startswith("ollama:") else rny_convert.match_local_ollama_for_hf(repo_id)
+    if ol_blob:
+        emit({"phase": "converting", "detail": f"Streaming local Ollama GGUF ({ol_blob.name}) -> {out_path.name}..."})
+        src = repo_id if repo_id.startswith("ollama:") else str(ol_blob)
+        fmt, cfg, vocab, merges, tensor_iter = rny_convert.open_streaming_source(src)
+        qmode = "q4" if quant == "auto" else quant
+        stats = rny_convert.stream_convert_to_rny(tensor_iter, cfg, fmt, vocab, merges, out_path, hot_layers, qmode)
+        emit({"phase": "done", "stats": stats, "detail": f"Saved {stats['output']} ({stats['file_mb']} MB)"})
+        return
+
     from huggingface_hub import HfApi, hf_hub_download
 
     emit({"phase": "inspecting", "repo_id": repo_id, "detail": f"Querying Hugging Face Hub metadata for {repo_id}..."})
     api = HfApi()
     info = api.model_info(repo_id, files_metadata=True)
-    wanted_exts = (".json", ".safetensors", ".model", ".txt")
+    wanted_exts = (".json", ".safetensors", ".model", ".txt", ".gguf")
     files = [
         s for s in (info.siblings or [])
         if any(s.rfilename.endswith(ext) for ext in wanted_exts)
@@ -151,7 +187,6 @@ def download_and_convert(repo_id: str, out_path: Path, quant: str, hot_layers: i
     def progress_watcher() -> None:
         while not stop_event.is_set():
             cur_bytes = dir_size_bytes(repo_cache) if repo_cache.exists() else 0
-            # Include incomplete blobs accurately
             dl_bytes = min(cur_bytes, total_bytes) if total_bytes > 0 else cur_bytes
             elapsed = max(0.05, time.perf_counter() - t_start)
             delta = max(0, cur_bytes - initial_bytes)
@@ -193,21 +228,21 @@ def download_and_convert(repo_id: str, out_path: Path, quant: str, hot_layers: i
     if snap_dir is None:
         raise RuntimeError(f"No files downloaded for {repo_id}")
 
-    emit({"phase": "converting", "detail": f"Packing {repo_id} tensors into aligned RNY3 ({quant})..."})
-    fmt, tensors, vocab, merges, cfg = rny_convert.detect_and_load_tensors(snap_dir)
+    emit({"phase": "converting", "detail": f"Packing {repo_id} tensors into aligned RNY4 ({quant})..."})
+    fmt, cfg, vocab, merges, tensor_iter = rny_convert.open_streaming_source(str(snap_dir))
     if quant == "auto":
         qmode = "1.58b" if "bitnet" in repo_id.lower() else "q4"
     else:
         qmode = quant
-    stats = rny_convert.convert_tensors_to_rny(tensors, cfg, fmt, vocab, merges, out_path, hot_layers, qmode)
+    stats = rny_convert.stream_convert_to_rny(tensor_iter, cfg, fmt, vocab, merges, out_path, hot_layers, qmode)
     emit({"phase": "done", "stats": stats, "detail": f"Saved {stats['output']} ({stats['file_mb']} MB)"})
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RUNNY Hugging Face Scanner & Live Downloader")
-    parser.add_argument("--scan", action="store_true", help="Scan local HF cache, models/, and Ollama")
-    parser.add_argument("--download", help="HF repo ID to download & convert with live JSON progress")
-    parser.add_argument("-o", "--output", help="Output .rny path")
+    parser = argparse.ArgumentParser(description="RUNNY Hugging Face & Ollama Scanner / Downloader")
+    parser.add_argument("--scan", action="store_true")
+    parser.add_argument("--download", help="HF repo ID or ollama:<tag>")
+    parser.add_argument("-o", "--output")
     parser.add_argument("--quant", choices=["auto", "q4", "1.58b"], default="auto")
     parser.add_argument("--hot-layers", type=int, default=2)
     args = parser.parse_args()
@@ -218,7 +253,7 @@ def main() -> None:
         return
 
     if args.download:
-        out_path = Path(args.output) if args.output else (repo_root / "models" / f"{args.download.split('/')[-1].lower()}.rny")
+        out_path = Path(args.output) if args.output else (repo_root / "models" / f"{args.download.split('/')[-1].replace(':', '-').lower()}.rny")
         if not out_path.is_absolute():
             out_path = repo_root / out_path
         download_and_convert(args.download, out_path, args.quant, args.hot_layers)
