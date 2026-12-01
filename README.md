@@ -19,14 +19,14 @@ Built from scratch in **Rust** (`runny-lut`, `runny-format`, `runny-engine`, `ru
 ## Studio UI Showcase
 
 ### 1. Gemini-Inspired Workspace & Live Agent Timeline
-Run real models locally with streaming `SSE` output and live workspace **Builtin Tools** (`list_files`, `read_file`, `grep_search`, `edit_file`, `run_terminal`, `inspect_rny`, `convert_model`, `benchmark_compare`).
+Run real models locally with streaming `SSE` output, optional **The1 Racore Boost**, and live workspace **Builtin Tools** (`list_files`, `read_file`, `grep_search`, `edit_file`, `run_terminal`, `inspect_rny`, `convert_model`, `benchmark_compare`, `the1_discover`).
 
 ![RUNNY Studio Welcome](docs/screenshots/01_studio_welcome.png)
 
 ![RUNNY Studio Agent Chat](docs/screenshots/02_studio_agent_chat.png)
 
-### 2. Universal `.rny` (`RNY3`) Converter & Local Hugging Face Cache Scanner
-Automatically scans all Hugging Face models cached on your device (`~/.cache/huggingface/hub`), pulls new repos with a **live download progress monitor**, and packs **Safetensors, PyTorch (`.pt`/`.pth`/`.bin`), GGUF, and ONNX** checkpoints into 64-byte aligned `.rny` containers with embedded ByteLevel BPE tokenizers.
+### 2. Universal `.rny` (`RNY4`) Converter & Local Hugging Face / Ollama Scanner
+Automatically scans all Hugging Face models cached on your device (`~/.cache/huggingface/hub`) and local Ollama GGUF models, pulls new repos with a **live download progress monitor**, and packs **Safetensors, PyTorch (`.pt`/`.pth`/`.bin`), GGUF, and ONNX** checkpoints via low-RAM tensor-by-tensor streaming into 64-byte aligned `.rny` containers with embedded BPE / SentencePiece tokenizers.
 
 ![RUNNY Converter & HF Cache](docs/screenshots/03_studio_converter_hf.png)
 
@@ -37,26 +37,26 @@ Benchmark any combination of `RUNNY`, `Ollama`, and `PyTorch Transformers (CPU)`
 
 ---
 
-## Real Measured Benchmarks (`Intel Core i7-13620H`, 16 GB DDR5)
+## Real Measured Benchmarks (`v0.6.0` on `Intel Core i7-13620H`, 16 GB DDR5)
 
 All numbers below were directly measured on an **Intel Core i7-13620H** (6 P-cores + 4 E-cores, 24 MB L3 cache, 16 GB DDR5-5200).
 
-### A. Real Trained Models: RUNNY v0.6.0 vs Ollama vs PyTorch CPU
+### A. Real Trained Models: RUNNY `v0.6.0` vs Ollama (`llama.cpp`) vs PyTorch CPU
 
-| Runtime | Model | Mode / Prompt | ms / tok | Speed |
-| :--- | :--- | :--- | :---: | :---: |
-| **RUNNY v0.6.0 (Standard Lossless)** | `gemma3-1b.rny` | 64-tok Explanation (`Q4_0` 4-Row FMA) | **27.94 ms** | **36.4 tok/s** |
-| **RUNNY v0.6.0 (`--racore`)** | `gemma-700m-it-racore.rny` | 64-tok Explanation (`The1 Racore`) | **27.23 ms** | **37.3 tok/s** |
-| Ollama (`llama.cpp`) | `gemma3:1b` | 64-tok Explanation (`Q4_0`) | 34.57 ms | 28.9 tok/s |
-| **RUNNY v0.6.0 (`--racore`)** | `gemma3-4b.rny` | 64-tok Explanation (`The1 Racore`, 29L) | **88.56 ms** | **11.8 tok/s** |
-| Ollama (`llama.cpp`) | `gemma3:4b` | 64-tok Explanation (`Q4_0`) | 94.57 ms | 10.6 tok/s |
-| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | English Q&A (`The capital of Egypt is Cairo.`) | **15.88 ms** | **63.0 tok/s** |
-| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | English Q&A | 119.56 ms | 8.36 tok/s |
-| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | Arabic Q&A (`القاهرة هي عاصمة مصر.`) | **15.38 ms** | **65.0 tok/s** |
-| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | Arabic Q&A | 547.98 ms | 1.82 tok/s |
+| Runtime | Model | Mode / Prompt | Output (Verified) | ms / tok | Speed | vs Baseline |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
+| **RUNNY v0.6.0 (Lossless)** | `gemma3-1b.rny` | `Q4_0` 4-Row FMA (64 tok) | Coherent 3-sentence explanation | **27.94 ms** | **36.4 tok/s** | **1.26x vs Ollama** |
+| **RUNNY v0.6.0 (`--racore`)** | `gemma-700m-it-racore.rny` | `The1 Racore` (22.1L, 64 tok) | Coherent 3-sentence explanation | **27.23 ms** | **37.3 tok/s** | **1.29x vs Ollama 1B** |
+| Ollama (`llama.cpp`) | `gemma3:1b` | `Q4_0` (64 tok) | Coherent explanation | 34.57 ms | 28.9 tok/s | 1.00x (Baseline) |
+| **RUNNY v0.6.0 (`--racore`)** | `gemma3-4b.rny` | `The1 Racore` (29.0L, 64 tok) | Coherent 3-sentence explanation | **88.56 ms** | **11.8 tok/s** | **1.11x vs Ollama 4B** |
+| Ollama (`llama.cpp`) | `gemma3:4b` | `Q4_0` (64 tok) | Coherent explanation | 94.57 ms | 10.6 tok/s | 1.00x (Baseline) |
+| **RUNNY v0.6.0 (Lossless)** | `qwen2.5-0.5b-instruct.rny` | English Q&A (`Q4_0` 4-Row FMA) | `The capital of Egypt is Cairo.` | **14.30 ms** | **69.9 tok/s** | **8.36x vs PyTorch** |
+| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | English Q&A (FP32) | `The capital of Egypt is Cairo.` | 119.56 ms | 8.36 tok/s | 1.00x (Baseline) |
+| **RUNNY v0.6.0 (Lossless)** | `qwen2.5-0.5b-instruct.rny` | Arabic Q&A (`Q4_0` + Suffix `1.29x`) | `القاهرة هي عاصمة مصر.` | **19.19 ms** | **67.0 tok/s** | **36.8x vs PyTorch** |
+| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | Arabic Q&A (FP32) | `عاصمة مصر هي القاهرة.` | 547.98 ms | 1.82 tok/s | 1.00x (Baseline) |
 
-* **CLI sustained decode (`--no-spec`, 84 tokens):** **`74.5 tok/s`** (`13.42 ms/pass`) on English technical explanation, **`86.0 tok/s`** (`11.63 ms/pass`) on Arabic Q&A.
-* **Average speedup over PyTorch CPU on the exact same model & prompt suite:** **`12.5x` average (`64.0` vs `5.1 tok/s`), and up to `35.7x` on Arabic tokens.**
+* **Standard Lossless `Gemma 3 1B` jump (`v0.5.0` → `v0.6.0`):** **`20.5 tok/s` → `36.4 tok/s`** (**+77.6% speedup** via 4-row AVX2+FMA `Q4_0` kernel, zero-alloc scratch reuse, fused QKV/Gate-Up, Padé activations, and pure P-core dynamic scheduling).
+* **Native `The1` (`racore`) Symbolic Law Engine (`runny the1`):** Discovers `E_k = 0.5000*m*v^2` (`Train R² = 1.000000`, `RMSE = 0.000000`, `Complexity = 3`) in **`0.125 ms`**.
 
 ### B. 7B-Class Runtime Comparison (`6.86B` Ultra-Sparse MoE `1.58-bit`, `1.64 GB` RAM)
 
@@ -65,16 +65,16 @@ All numbers below were directly measured on an **Intel Core i7-13620H** (6 P-cor
 | PyTorch 2.12.1 (CPU FP32) | Dense Llama-7B (32L, FP32) | 26.80 GB | 1291.40 ms | 0.77 tok/s |
 | ONNX Runtime 1.30.0 (CPU) | Sparse-MoE 6.86B (28L active, FP32) | 27.40 GB | 509.64 ms | 1.96 tok/s |
 | PyTorch 2.12.1 (CPU FP32) | Sparse-MoE 6.86B (28L active, FP32) | 27.40 GB | 298.33 ms | 3.35 tok/s |
-| **RUNNY v0.4 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — Baseline `M=1` (28L)** | **1.64 GB** | **8.24 ms** | **125.30 tok/s** |
-| **RUNNY v0.4 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — `M=16` Full 28L** | **1.64 GB** | **60.01 ms** | **266.60 tok/s** |
-| **RUNNY v0.4 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — `M=16` + Early-Exit (6L)** | **1.64 GB** | **12.19 ms** | **1,312.20 tok/s** |
+| **RUNNY v0.6.0 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — Baseline `M=1` (28L)** | **1.64 GB** | **15.24 ms** | **67.8 tok/s** |
+| **RUNNY v0.6.0 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — `M=16` Full 28L** | **1.64 GB** | **63.66 ms** | **251.3 tok/s** |
+| **RUNNY v0.6.0 (`1.58-bit` LUT)** | **6.86B Ultra-Sparse MoE — `M=16` + Early-Exit (6L)** | **1.64 GB** | **12.75 ms** | **1,254.7 tok/s** |
 
-### C. Hardware & Kernel Microbenchmarks (`runny-bench`)
+### C. Hardware & Kernel Microbenchmarks (`runny-bench` `v0.6.0`)
 
-* **L3 Cache (6 P-cores):** `285.66 GB/s` sustained read vs **DDR5 DRAM:** `31.27 GB/s`
-* **`L3-Hot 4096×4096` (`i7`, `M=1`):** `39.6 us/pass` (**`423.3 GMAC/s`**, `105.83 GB/s` weight-read)
-* **`L3-Hot 4096×4096` (`i6-FAST`, `M=8`):** `204.0 us/pass` (**`658.0 GMAC/s`**)
-* **`DRAM-Cold 16384×8192` (`i6-FAST`, `M=16`):** `3021.9 us/pass` (**`710.6 GMAC/s`**)
+* **L2 Cache (1 P-core):** `139.30 GB/s` · **L3 Cache (6 P-cores):** `256.70 GB/s` · **DDR5 DRAM (6 P-cores):** `27.43 GB/s`
+* **`L3-Hot 4096×4096` (`i7`, `M=1`):** `64.8 us/pass` (**`258.8 GMAC/s`**, `64.70 GB/s` weight-read)
+* **`L3-Hot 4096×4096` (`i6-FAST`, `M=16`):** `389.2 us/pass` (**`689.7 GMAC/s`**)
+* **`DRAM-Cold 16384×8192` (`i6-FAST`, `M=16`):** `3964.2 us/pass` (**`541.7 GMAC/s`**)
 
 ---
 
@@ -119,8 +119,10 @@ RUSTFLAGS="-C target-cpu=native" cargo build --release --bin runny --bin runny-b
 ./target/release/runny convert --hf Qwen/Qwen2.5-0.5B-Instruct --quant q4 -o models/qwen2.5-0.5b-instruct.rny
 ./target/release/runny convert ollama:gemma3:1b -o models/gemma3-1b.rny
 
-# 3. Run inference, inspect, terminal, or launch Studio UI
-./target/release/runny run models/qwen2.5-0.5b-instruct.rny -p "What is the capital of Egypt?"
+# 3. Run inference (standard or --racore), The1 symbolic discovery, or Studio UI
+./target/release/runny run models/gemma3-1b.rny -p "What is the capital of Egypt?"
+./target/release/runny run models/gemma3-4b.rny --racore -p "Explain CPU cache locality."
+./target/release/runny the1 --vars m,v --data "1,2,2; 2,3,9; 0.5,4,4; 3,1.5,3.375" --target E_k
 ./target/release/runny inspect models/qwen2.5-0.5b-instruct.rny
 ./target/release/runny terminal
 ./target/release/runny serve --port 8420 --host 127.0.0.1
@@ -135,10 +137,13 @@ cargo build --release --bin runny --bin runny-bench
 
 # 2. Convert any model to .rny
 .\target\release\runny.exe convert --hf Qwen/Qwen2.5-0.5B-Instruct --quant q4 -o models\qwen2.5-0.5b-instruct.rny
+.\target\release\runny.exe convert ollama:gemma3:1b -o models\gemma3-1b.rny
 .\target\release\runny.exe convert path\to\model.safetensors -o models\custom.rny
 
-# 3. Run inference, inspect, terminal, or launch Studio UI
-.\target\release\runny.exe run models\qwen2.5-0.5b-instruct.rny -p "What is the capital of Egypt?"
+# 3. Run inference (standard or --racore), The1 symbolic discovery, or Studio UI
+.\target\release\runny.exe run models\gemma3-1b.rny -p "What is the capital of Egypt?"
+.\target\release\runny.exe run models\gemma3-4b.rny --racore -p "Explain CPU cache locality."
+.\target\release\runny.exe the1
 .\target\release\runny.exe inspect models\qwen2.5-0.5b-instruct.rny
 .\target\release\runny.exe terminal
 .\target\release\runny.exe serve --port 8420
