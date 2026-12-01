@@ -9,7 +9,7 @@ use crate::ops::{
 use crate::pool::PCorePool;
 use crate::speculative::{verify_greedy_batch, SuffixDrafter};
 use crate::tokenizer::BpeTokenizer;
-use runny_format::{read_rny_file, ModelConfig, TensorDType, TensorPlacement};
+use runny_format::{ModelConfig, RnyReader, TensorDType, TensorPlacement};
 use runny_lut::q4::PackedQ4Matrix;
 use runny_lut::PackedTernaryMatrix;
 use std::io;
@@ -52,6 +52,7 @@ pub struct SparseMoEModel {
     pub embed_i8: Vec<i8>,
     pub embed_scale: f32,
     pub embed_f32: Option<Vec<f32>>,
+    pub embed_q4: Option<PackedQ4Matrix>,
     pub norm_final: Vec<f32>,
     pub lm_head: WeightMatrix,
     pub layers: Vec<LayerWeights>,
@@ -154,6 +155,7 @@ impl SparseMoEModel {
             embed_i8,
             embed_scale: 1.0 / 63.0,
             embed_f32: None,
+            embed_q4: None,
             norm_final,
             lm_head,
             layers,
@@ -162,129 +164,149 @@ impl SparseMoEModel {
     }
 
     pub fn from_rny_file<P: AsRef<Path>>(path: P, max_seq: usize) -> io::Result<Self> {
-        let loaded = read_rny_file(path)?;
+        let loaded = RnyReader::open(path)?;
         let cfg = loaded.header.config.clone();
         let d = cfg.d_model;
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
+        let load_q4 = |name: &str| -> io::Result<Option<(PackedQ4Matrix, TensorPlacement)>> {
+            let Some((desc, data)) = loaded.tensor_bytes(&format!("{name}.q4"))? else {
+                return Ok(None);
+            };
+            let Some((_, bytes)) = loaded.tensor_bytes(&format!("{name}.q4_scales"))? else {
+                return Ok(None);
+            };
+            let scales = bytes
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            let matrix = PackedQ4Matrix::from_packed_parts(
+                desc.rows as usize,
+                desc.cols as usize,
+                data,
+                scales,
+            );
+            Ok(Some((matrix, desc.placement)))
+        };
+
         let load_weight =
-            |name: &str, rows: usize, cols: usize, seed: u64| -> (WeightMatrix, bool) {
-                if let Some((desc_q4, data_b)) = loaded.tensor_bytes(&format!("{name}.q4")) {
-                    if let Some((_, scales_b)) = loaded.tensor_bytes(&format!("{name}.q4_scales")) {
-                        let mut scales = Vec::with_capacity(scales_b.len() / 4);
-                        for ch in scales_b.chunks_exact(4) {
-                            scales.push(f32::from_le_bytes(ch.try_into().unwrap()));
-                        }
-                        let q4 = PackedQ4Matrix::from_packed_parts(
-                            desc_q4.rows as usize,
-                            desc_q4.cols as usize,
-                            data_b.to_vec(),
-                            scales,
-                        );
-                        return (
-                            WeightMatrix::Q4(q4),
-                            desc_q4.placement == TensorPlacement::HotL3,
-                        );
-                    }
+            |name: &str, rows: usize, cols: usize, seed: u64| -> io::Result<(WeightMatrix, bool)> {
+                if let Some((matrix, placement)) = load_q4(name)? {
+                    return Ok((
+                        WeightMatrix::Q4(matrix),
+                        placement == TensorPlacement::HotL3,
+                    ));
                 }
-                if let Some((desc, bytes)) = loaded.tensor_bytes(name) {
+                if let Some((desc, bytes)) = loaded.tensor_bytes(name)? {
                     if desc.dtype == TensorDType::PackedTernary158 {
                         let mat = PackedTernaryMatrix::from_packed_bytes(
                             desc.rows as usize,
                             desc.cols as usize,
-                            bytes,
+                            &bytes,
                         );
-                        return (
+                        return Ok((
                             WeightMatrix::Ternary158 {
                                 mat,
                                 scale: desc.scale,
                             },
                             desc.placement == TensorPlacement::HotL3,
-                        );
+                        ));
                     }
                 }
-                (
+                Ok((
                     WeightMatrix::Ternary158 {
                         mat: PackedTernaryMatrix::from_seed(rows, cols, seed),
                         scale: 1.0,
                     },
                     false,
-                )
+                ))
             };
 
-        let load_f32_opt = |name: &str| -> Option<Vec<f32>> {
-            let (_, bytes) = loaded.tensor_bytes(name)?;
+        let load_f32_opt = |name: &str| -> io::Result<Option<Vec<f32>>> {
+            let Some((_, bytes)) = loaded.tensor_bytes(name)? else {
+                return Ok(None);
+            };
             let mut out = Vec::with_capacity(bytes.len() / 4);
             for ch in bytes.chunks_exact(4) {
                 out.push(f32::from_le_bytes(ch.try_into().unwrap()));
             }
-            Some(out)
+            Ok(Some(out))
         };
 
-        let load_f32_vec = |name: &str, expected_len: usize, default_val: f32| -> Vec<f32> {
-            load_f32_opt(name)
-                .filter(|v| v.len() >= expected_len)
-                .map(|mut v| {
-                    v.truncate(expected_len);
-                    v
-                })
-                .unwrap_or_else(|| vec![default_val; expected_len])
-        };
+        let load_f32_vec =
+            |name: &str, expected_len: usize, default_val: f32| -> io::Result<Vec<f32>> {
+                let values = load_f32_opt(name)?;
+                Ok(values
+                    .filter(|v| v.len() >= expected_len)
+                    .map(|mut v| {
+                        v.truncate(expected_len);
+                        v
+                    })
+                    .unwrap_or_else(|| vec![default_val; expected_len]))
+            };
 
-        let embed_f32 = load_f32_opt("embed_f32");
-        let (embed_i8, embed_scale) = if let Some((desc, bytes)) = loaded.tensor_bytes("embed_i8")
-        {
-            (bytes.iter().map(|&b| b as i8).collect(), desc.scale)
-        } else if let Some(ref ef) = embed_f32 {
-            (Vec::with_capacity(ef.len()), 1.0)
+        let embed_f32 = load_f32_opt("embed_f32")?;
+        let quantized_embedding = loaded.tensor_bytes("embed_i8")?;
+        let embed_q4 = if embed_f32.is_none() && quantized_embedding.is_none() {
+            load_q4("embed_lookup")?.map(|(matrix, _)| matrix)
+        } else {
+            None
+        };
+        let (embed_i8, embed_scale) = if let Some((desc, bytes)) = quantized_embedding {
+            (
+                bytes.into_iter().map(|byte| byte as i8).collect(),
+                desc.scale,
+            )
+        } else if embed_f32.is_some() || embed_q4.is_some() {
+            (Vec::new(), 1.0)
         } else {
             (vec![0i8; cfg.vocab_size * d], 1.0 / 63.0)
         };
 
-        let norm_final = load_f32_vec("norm_final", d, 1.0);
-        let (lm_head, _) = if loaded.tensor_bytes("lm_head.q4").is_some()
-            || loaded.tensor_bytes("lm_head").is_some()
-        {
-            load_weight("lm_head", cfg.vocab_size, d, 0xCAFE_BABE)
-        } else if cfg.tie_word_embeddings && loaded.tensor_bytes("embed.q4").is_some() {
-            load_weight("embed", cfg.vocab_size, d, 0xCAFE_BABE)
-        } else {
-            load_weight("lm_head", cfg.vocab_size, d, 0xCAFE_BABE)
-        };
+        let norm_final = load_f32_vec("norm_final", d, 1.0)?;
+        let (lm_head, _) =
+            if loaded.contains_tensor("lm_head.q4") || loaded.contains_tensor("lm_head") {
+                load_weight("lm_head", cfg.vocab_size, d, 0xCAFE_BABE)?
+            } else if cfg.tie_word_embeddings && loaded.contains_tensor("embed.q4") {
+                load_weight("embed", cfg.vocab_size, d, 0xCAFE_BABE)?
+            } else {
+                load_weight("lm_head", cfg.vocab_size, d, 0xCAFE_BABE)?
+            };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers {
             let base_seed = ((l as u64) + 1) * 1_000_003;
-            let norm_attn = load_f32_vec(&format!("layers.{l}.norm_attn"), d, 1.0);
-            let norm_ffn = load_f32_vec(&format!("layers.{l}.norm_ffn"), d, 1.0);
-            let (wq, hot_q) = load_weight(&format!("layers.{l}.attn.wq"), q_dim, d, base_seed + 11);
-            let (wk, _) = load_weight(&format!("layers.{l}.attn.wk"), kv_dim, d, base_seed + 12);
-            let (wv, _) = load_weight(&format!("layers.{l}.attn.wv"), kv_dim, d, base_seed + 13);
-            let (wo, _) = load_weight(&format!("layers.{l}.attn.wo"), d, q_dim, base_seed + 14);
-            let bq = load_f32_opt(&format!("layers.{l}.attn.bq"));
-            let bk = load_f32_opt(&format!("layers.{l}.attn.bk"));
-            let bv = load_f32_opt(&format!("layers.{l}.attn.bv"));
-            let router = load_f32_vec(&format!("layers.{l}.router"), cfg.n_experts * d, 0.0);
+            let norm_attn = load_f32_vec(&format!("layers.{l}.norm_attn"), d, 1.0)?;
+            let norm_ffn = load_f32_vec(&format!("layers.{l}.norm_ffn"), d, 1.0)?;
+            let (wq, hot_q) =
+                load_weight(&format!("layers.{l}.attn.wq"), q_dim, d, base_seed + 11)?;
+            let (wk, _) = load_weight(&format!("layers.{l}.attn.wk"), kv_dim, d, base_seed + 12)?;
+            let (wv, _) = load_weight(&format!("layers.{l}.attn.wv"), kv_dim, d, base_seed + 13)?;
+            let (wo, _) = load_weight(&format!("layers.{l}.attn.wo"), d, q_dim, base_seed + 14)?;
+            let bq = load_f32_opt(&format!("layers.{l}.attn.bq"))?;
+            let bk = load_f32_opt(&format!("layers.{l}.attn.bk"))?;
+            let bv = load_f32_opt(&format!("layers.{l}.attn.bv"))?;
+            let router = load_f32_vec(&format!("layers.{l}.router"), cfg.n_experts * d, 0.0)?;
 
             let (shared_gate, _) = load_weight(
                 &format!("layers.{l}.shared.gate"),
                 cfg.shared_ffn_dim.max(8),
                 d,
                 base_seed + 21,
-            );
+            )?;
             let (shared_up, _) = load_weight(
                 &format!("layers.{l}.shared.up"),
                 cfg.shared_ffn_dim.max(8),
                 d,
                 base_seed + 22,
-            );
+            )?;
             let (shared_down, _) = load_weight(
                 &format!("layers.{l}.shared.down"),
                 d,
                 cfg.shared_ffn_dim.max(8),
                 base_seed + 23,
-            );
+            )?;
 
             let mut experts = Vec::with_capacity(cfg.n_experts);
             for e in 0..cfg.n_experts {
@@ -294,19 +316,19 @@ impl SparseMoEModel {
                     cfg.expert_ffn_dim,
                     d,
                     es + 1,
-                );
+                )?;
                 let (up, _) = load_weight(
                     &format!("layers.{l}.experts.{e}.up"),
                     cfg.expert_ffn_dim,
                     d,
                     es + 2,
-                );
+                )?;
                 let (down, _) = load_weight(
                     &format!("layers.{l}.experts.{e}.down"),
                     d,
                     cfg.expert_ffn_dim,
                     es + 3,
-                );
+                )?;
                 experts.push(ExpertWeights { gate, up, down });
             }
 
@@ -340,6 +362,7 @@ impl SparseMoEModel {
             embed_i8,
             embed_scale,
             embed_f32,
+            embed_q4,
             norm_final,
             lm_head,
             layers,
@@ -380,6 +403,10 @@ impl SparseMoEModel {
     pub fn packed_weight_bytes(&self) -> usize {
         let mut total = self.embed_i8.len()
             + self.embed_f32.as_ref().map(|v| v.len() * 4).unwrap_or(0)
+            + self
+                .embed_q4
+                .as_ref()
+                .map_or(0, |matrix| matrix.data.len() + matrix.scales.len() * 4)
             + self.lm_head.byte_len();
         for l in &self.layers {
             total += l.wq.byte_len()
@@ -501,12 +528,14 @@ pub fn forward_batch(
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
     let fallback_scale = 1.0f32 / (d as f32).sqrt();
 
-    // 1. Token embedding lookup (exact f32 if present, else i8).
+    // 1. Token embedding lookup.
     for (m, &tok) in tokens.iter().enumerate() {
         let tid = (tok as usize) % cfg.vocab_size;
         let dst = &mut state.hidden[m * d..(m + 1) * d];
         if let Some(ref ef) = model.embed_f32 {
             dst.copy_from_slice(&ef[tid * d..(tid + 1) * d]);
+        } else if let Some(ref matrix) = model.embed_q4 {
+            matrix.dequantize_row(tid, dst);
         } else {
             let src = &model.embed_i8[tid * d..(tid + 1) * d];
             for (o, &v) in dst.iter_mut().zip(src.iter()) {

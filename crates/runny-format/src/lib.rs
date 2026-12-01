@@ -1,5 +1,6 @@
 //! Zero-copy `.rny` (`RNY1` / `RNY2` / `RNY3`) model container and Sparse-MoE / Dense LLM configuration.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -529,6 +530,61 @@ pub fn read_rny_header<P: AsRef<Path>>(path: P) -> io::Result<(RnyFileHeader, Ve
     let mut f = File::open(path)?;
     let (hdr, descs, _) = read_header_internal(&mut f)?;
     Ok((hdr, descs))
+}
+
+/// Reads tensor payloads on demand so a model loader can keep only its own weight buffers.
+pub struct RnyReader {
+    pub header: RnyFileHeader,
+    descriptors: HashMap<String, TensorDesc>,
+    file: RefCell<File>,
+    payload_start: u64,
+}
+
+impl RnyReader {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let (header, descriptors, payload_start) = read_header_internal(&mut file)?;
+        let payload_len = file.metadata()?.len().saturating_sub(payload_start);
+        for desc in &descriptors {
+            if desc
+                .byte_offset
+                .checked_add(desc.byte_len)
+                .is_none_or(|end| end > payload_len)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RNY tensor exceeds payload",
+                ));
+            }
+        }
+        let descriptors = descriptors
+            .into_iter()
+            .map(|desc| (desc.name.clone(), desc))
+            .collect();
+        Ok(Self {
+            header,
+            descriptors,
+            file: RefCell::new(file),
+            payload_start,
+        })
+    }
+
+    pub fn contains_tensor(&self, name: &str) -> bool {
+        self.descriptors.contains_key(name)
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> io::Result<Option<(&TensorDesc, Vec<u8>)>> {
+        let Some(desc) = self.descriptors.get(name) else {
+            return Ok(None);
+        };
+        let size = usize::try_from(desc.byte_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "RNY tensor is too large"))?;
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(self.payload_start + desc.byte_offset))?;
+        let mut bytes = vec![0; size];
+        file.read_exact(&mut bytes)?;
+        Ok(Some((desc, bytes)))
+    }
 }
 
 pub fn read_rny_file<P: AsRef<Path>>(path: P) -> io::Result<LoadedRnyFile> {

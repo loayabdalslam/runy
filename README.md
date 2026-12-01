@@ -6,6 +6,27 @@ Built from scratch in **Rust** (`runny-lut`, `runny-format`, `runny-engine`, `ru
 
 ---
 
+<!-- cpu-benchmark:start -->
+## CPU benchmark
+
+Measured on an **AMD EPYC 9V74** Linux VM with **6 threads**, 9.7 GiB RAM, and CPU-only inference. The table uses the median decode throughput from three runs of each pretrained Qwen2.5 Instruct model.
+
+![Qwen2.5 Instruct CPU decode throughput for Runny, llama.cpp, Ollama, ONNX Runtime GenAI, OpenVINO GenAI and PyTorch](docs/benchmarks/cpu-qwen2.5.svg)
+
+| Runtime | 500M | 3B | 7B |
+| --- | ---: | ---: | ---: |
+| Runny | **114.3** | **19.5** | **11.0** |
+| llama.cpp | 134.0 | 31.1 | 19.5 |
+| Ollama | 129.8 | 31.4 | 18.5 |
+| ONNX Runtime GenAI | 136.8 | 30.1 | 14.1 |
+| OpenVINO GenAI | 82.0 | 22.3 | 14.4 |
+| PyTorch + Transformers | 28.7 | 8.1 | 10.8 |
+
+Values are generated tokens per second after prefill. Each run used one request, greedy decoding, and 64 output tokens. Runny, llama.cpp and Ollama use the same source Q4_0 GGUF checkpoints. Runny repacks selected higher-precision projections to Q4. ONNX Runtime and OpenVINO use their own INT4 exports, and PyTorch uses the precision listed in the benchmark notes.
+
+[Method, model revisions and reproduction commands](docs/benchmarks/cpu-qwen2.5.md) · [Raw samples and outputs](docs/benchmarks/cpu-qwen2.5.json)
+<!-- cpu-benchmark:end -->
+
 ## Studio UI Showcase
 
 ### 1. Gemini-Inspired Workspace & Live Agent Timeline
@@ -27,7 +48,7 @@ Benchmark any combination of `RUNNY`, `Ollama`, and `PyTorch Transformers (CPU)`
 
 ---
 
-## Real Measured Benchmarks (`Intel Core i7-13620H`, 16 GB DDR5)
+## Earlier Intel Core i7-13620H measurements
 
 All numbers below were directly measured on an **Intel Core i7-13620H** (6 P-cores + 4 E-cores, 24 MB L3 cache, 16 GB DDR5-5200).
 
@@ -43,7 +64,11 @@ All numbers below were directly measured on an **Intel Core i7-13620H** (6 P-cor
 * **CLI sustained decode (`--no-spec`, 84 tokens):** **`74.5 tok/s`** (`13.42 ms/pass`) on English technical explanation, **`86.0 tok/s`** (`11.63 ms/pass`) on Arabic Q&A.
 * **Average speedup over PyTorch CPU on the exact same model & prompt suite:** **`12.5x` average (`64.0` vs `5.1 tok/s`), and up to `35.7x` on Arabic tokens.**
 
-### B. 7B-Class Runtime Comparison (`6.86B` Ultra-Sparse MoE `1.58-bit`, `1.64 GB` RAM)
+### B. Synthetic 6.86B MoE benchmark (1.58-bit)
+
+The Runny rows below use the built-in synthetic MoE and include multi-token and early-exit modes. The table includes heterogeneous model architectures and precisions.
+
+The Runny rows below use the built-in synthetic MoE and include multi-token and early-exit modes. The table includes heterogeneous model architectures and precisions.
 
 | Runtime | Model / Mode | RAM Footprint | ms / pass | Throughput |
 | :--- | :--- | :---: | :---: | :---: |

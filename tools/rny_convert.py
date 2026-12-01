@@ -16,8 +16,9 @@ import json
 import re
 import struct
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Callable, Dict, Iterable, List, Tuple
 
 import numpy as np
 
@@ -111,13 +112,22 @@ def quantize_embed_i8(w: np.ndarray) -> Tuple[bytes, float]:
     return q.tobytes(), scale
 
 
+@dataclass(frozen=True)
+class LazyTensorPayload:
+    byte_length: int
+    chunks: Callable[[], Iterable[bytes]]
+
+    def __len__(self) -> int:
+        return self.byte_length
+
+
 def write_rny_v3(
     out_path: Path,
     cfg: Dict[str, int | float | bool],
     source_format: str,
     vocab: List[str],
     merges: List[str],
-    tensors: List[Tuple[str, int, int, int, int, float, bytes]],
+    tensors: List[Tuple[str, int, int, int, int, float, bytes | LazyTensorPayload]],
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as f:
@@ -172,7 +182,12 @@ def write_rny_v3(
             f.write(b"\x00" * align_pad)
 
         for _, _, _, _, _, _, data in tensors:
-            f.write(data)
+            if isinstance(data, LazyTensorPayload):
+                written = sum(f.write(chunk) for chunk in data.chunks())
+                if written != len(data):
+                    raise ValueError(f"Expected {len(data)} tensor bytes, received {written}")
+            else:
+                f.write(data)
             rem = len(data) % 64
             if rem:
                 f.write(b"\x00" * (64 - rem))
