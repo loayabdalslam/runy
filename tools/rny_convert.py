@@ -371,6 +371,16 @@ def infer_config_from_gguf(reader, has_lm_head: bool, embed_shape: Optional[Tupl
     }
 
 
+def ollama_roots() -> List[Path]:
+    roots: List[Path] = []
+    env_dir = os.environ.get("OLLAMA_MODELS")
+    if env_dir:
+        roots.append(Path(env_dir))
+    roots.append(Path.home() / ".ollama" / "models")
+    roots.append(Path("/usr/share/ollama/.ollama/models"))
+    return roots
+
+
 def resolve_ollama_blob(model_tag: str) -> Optional[Path]:
     tag = model_tag[len("ollama:"):] if model_tag.startswith("ollama:") else model_tag
     if ":" in tag:
@@ -379,20 +389,20 @@ def resolve_ollama_blob(model_tag: str) -> Optional[Path]:
         repo, ver = tag, "latest"
     if "/" not in repo:
         repo = f"library/{repo}"
-    ollama_root = Path(os.environ.get("OLLAMA_MODELS", str(Path.home() / ".ollama" / "models")))
-    manifest = ollama_root / "manifests" / "registry.ollama.ai" / repo / ver
-    if not manifest.exists():
-        return None
-    try:
-        m = json.loads(manifest.read_text(encoding="utf-8"))
-        for layer in m.get("layers", []):
-            if layer.get("mediaType") == "application/vnd.ollama.image.model":
-                digest = layer["digest"].replace(":", "-")
-                blob = ollama_root / "blobs" / digest
-                if blob.exists():
-                    return blob
-    except Exception:
-        pass
+    for ollama_root in ollama_roots():
+        manifest = ollama_root / "manifests" / "registry.ollama.ai" / repo / ver
+        if not manifest.exists():
+            continue
+        try:
+            m = json.loads(manifest.read_text(encoding="utf-8"))
+            for layer in m.get("layers", []):
+                if layer.get("mediaType") == "application/vnd.ollama.image.model":
+                    digest = layer["digest"].replace(":", "-")
+                    blob = ollama_root / "blobs" / digest
+                    if blob.exists():
+                        return blob
+        except Exception:
+            pass
     return None
 
 

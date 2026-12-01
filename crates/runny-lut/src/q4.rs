@@ -188,6 +188,40 @@ pub fn q4_gemv_scalar(w: &PackedQ4Matrix, x: &QuantizedQ8Activations, out: &mut 
     }
 }
 
+unsafe fn q4_gemm_scalar_range_ptr(
+    w: &PackedQ4Matrix,
+    xs: &[QuantizedQ8Activations],
+    row_start: usize,
+    row_end: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    let n_blocks = w.n_blocks;
+    for r in row_start..row_end {
+        for (m, x) in xs.iter().enumerate() {
+            let mut acc = 0.0f32;
+            for b in 0..n_blocks {
+                let w_scale = w.scales[r * n_blocks + b];
+                let x_scale = x.scales[b];
+                if w_scale == 0.0 || x_scale == 0.0 {
+                    continue;
+                }
+                let bytes = &w.data[(r * n_blocks + b) * 16..(r * n_blocks + b + 1) * 16];
+                let xq = &x.blocks[b].q;
+                let mut dot_u = 0i32;
+                for j in 0..16 {
+                    let u0 = (bytes[j] & 0x0F) as i32;
+                    let u1 = ((bytes[j] >> 4) & 0x0F) as i32;
+                    dot_u += u0 * (xq[j] as i32) + u1 * (xq[j + 16] as i32);
+                }
+                let dot_q = dot_u - 8 * x.sums[b];
+                acc += (dot_q as f32) * w_scale * x_scale;
+            }
+            *out_ptr.add(m * out_stride + r) = acc;
+        }
+    }
+}
+
 /// # Safety
 /// Caller must ensure `row_start..row_end <= w.rows` and `out_ptr` is disjoint across concurrent writers.
 pub unsafe fn q4_gemm_range_ptr(
@@ -205,8 +239,7 @@ pub unsafe fn q4_gemm_range_ptr(
             return;
         }
     }
-    let _ = (w, xs, row_start, row_end, out_ptr, out_stride);
-    panic!("AVX2 is required");
+    q4_gemm_scalar_range_ptr(w, xs, row_start, row_end, out_ptr, out_stride);
 }
 
 #[cfg(target_arch = "x86_64")]

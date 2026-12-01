@@ -3,6 +3,7 @@ use runny_lut::{
     gemm_multi_token_i6_range_ptr, gemm_multi_token_range_ptr, gemv_m1_range_ptr, ActivationLut,
     PackedTernaryMatrix,
 };
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use std::time::Instant;
 #[allow(dead_code)]
 struct Align64([u8; 64]);
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn avx2_sum_bytes(ptr: *const u8, bytes: usize) -> u64 {
     let mut acc0 = _mm256_setzero_si256();
@@ -38,12 +40,27 @@ unsafe fn avx2_sum_bytes(ptr: *const u8, bytes: usize) -> u64 {
     out.iter().sum()
 }
 
+unsafe fn sum_bytes_fast(ptr: *const u8, bytes: usize) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            return avx2_sum_bytes(ptr, bytes);
+        }
+    }
+    let words = std::slice::from_raw_parts(ptr as *const u64, bytes / 8);
+    let mut s = 0u64;
+    for &w in words {
+        s = s.wrapping_add(w);
+    }
+    s
+}
+
 fn measure_read_bandwidth(pool: &PCorePool, name: &str, bytes: usize, iters: usize, single_thread: bool) {
     let blocks = vec![Align64([1u8; 64]); bytes.div_ceil(64)];
     let base_ptr = blocks.as_ptr() as usize;
     let total_bytes = blocks.len() * 64;
 
-    let warm = unsafe { avx2_sum_bytes(base_ptr as *const u8, total_bytes) };
+    let warm = unsafe { sum_bytes_fast(base_ptr as *const u8, total_bytes) };
     std::hint::black_box(warm);
 
     let n_threads = if single_thread { 1 } else { pool.n_threads };
@@ -51,7 +68,7 @@ fn measure_read_bandwidth(pool: &PCorePool, name: &str, bytes: usize, iters: usi
     if single_thread {
         let mut sink = 0u64;
         for _ in 0..iters {
-            sink = sink.wrapping_add(unsafe { avx2_sum_bytes(base_ptr as *const u8, total_bytes) });
+            sink = sink.wrapping_add(unsafe { sum_bytes_fast(base_ptr as *const u8, total_bytes) });
         }
         std::hint::black_box(sink);
     } else {
@@ -65,7 +82,7 @@ fn measure_read_bandwidth(pool: &PCorePool, name: &str, bytes: usize, iters: usi
             };
             let mut sink = 0u64;
             for _ in 0..iters {
-                sink = sink.wrapping_add(unsafe { avx2_sum_bytes(ptr_val as *const u8, len) });
+                sink = sink.wrapping_add(unsafe { sum_bytes_fast(ptr_val as *const u8, len) });
             }
             std::hint::black_box(sink);
         });

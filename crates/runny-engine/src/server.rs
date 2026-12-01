@@ -3,15 +3,15 @@
 use crate::model::{run_speculative_decode_streaming, EngineState, SparseMoEModel};
 use crate::pool::PCorePool;
 use crate::tools::{
-    json_escape, tool_edit_file, tool_grep_search, tool_inspect_rny, tool_list_files,
-    tool_read_file, tool_run_terminal,
+    json_escape, python_command, resolve_asset_path, tool_edit_file, tool_grep_search,
+    tool_inspect_rny, tool_list_files, tool_read_file, tool_run_terminal,
 };
 use runny_format::ModelConfig;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 pub struct RuntimeSession {
@@ -91,8 +91,28 @@ impl RuntimeSession {
     pub fn system_json(&self) -> String {
         let cfg = &self.model.config;
         let ram_mb = self.model.packed_weight_bytes() as f64 / (1024.0 * 1024.0);
+        let simd = if cfg!(target_arch = "x86_64") {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    "AVX2"
+                } else {
+                    "Scalar"
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                "Scalar"
+            }
+        } else {
+            std::env::consts::ARCH
+        };
         format!(
-            "{{\"p_cores\":{},\"e_cores\":{},\"model_name\":\"{}\",\"source_format\":\"{}\",\"total_params\":{},\"active_params_full\":{},\"ram_mb\":{:.2},\"n_layers\":{},\"n_experts\":{},\"d_model\":{},\"vocab_size\":{},\"tools\":[\"list_files\",\"read_file\",\"grep_search\",\"edit_file\",\"run_terminal\",\"inspect_rny\",\"convert_model\",\"benchmark_compare\"]}}",
+            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\",\"p_cores\":{},\"e_cores\":{},\"model_name\":\"{}\",\"source_format\":\"{}\",\"total_params\":{},\"active_params_full\":{},\"ram_mb\":{:.2},\"n_layers\":{},\"n_experts\":{},\"d_model\":{},\"vocab_size\":{},\"tools\":[\"list_files\",\"read_file\",\"grep_search\",\"edit_file\",\"run_terminal\",\"inspect_rny\",\"convert_model\",\"benchmark_compare\"]}}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            simd,
             self.pool.topology.p_core_masks.len(),
             self.pool.topology.e_core_masks.len(),
             json_escape(&self.model_name),
@@ -287,18 +307,18 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
 
     // Static UI assets
     if method == "GET" && (path == "/" || path == "/index.html") {
-        let html = fs::read(root.join("ui/index.html"))
+        let html = fs::read(resolve_asset_path(&root, "ui/index.html"))
             .unwrap_or_else(|_| b"<h1>RUNNY UI not found in ui/index.html</h1>".to_vec());
         send_http(stream, "200 OK", "text/html; charset=utf-8", &html);
         return;
     }
     if method == "GET" && path == "/styles.css" {
-        let css = fs::read(root.join("ui/styles.css")).unwrap_or_default();
+        let css = fs::read(resolve_asset_path(&root, "ui/styles.css")).unwrap_or_default();
         send_http(stream, "200 OK", "text/css; charset=utf-8", &css);
         return;
     }
     if method == "GET" && path == "/app.js" {
-        let js = fs::read(root.join("ui/app.js")).unwrap_or_default();
+        let js = fs::read(resolve_asset_path(&root, "ui/app.js")).unwrap_or_default();
         send_http(
             stream,
             "200 OK",
@@ -321,8 +341,10 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
     }
 
     if method == "GET" && path == "/api/hf/local" {
-        let out = Command::new("python")
-            .args(["tools/hf_manager.py", "--scan"])
+        let script = resolve_asset_path(&root, "tools/hf_manager.py");
+        let out = python_command(&root)
+            .arg(script)
+            .arg("--scan")
             .current_dir(&root)
             .output();
         match out {
@@ -370,10 +392,11 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
             return;
         }
 
-        let mut child = match Command::new("python")
+        let hf_script = resolve_asset_path(&root, "tools/hf_manager.py");
+        let mut child = match python_command(&root)
+            .arg("-u")
+            .arg(hf_script)
             .args([
-                "-u",
-                "tools/hf_manager.py",
                 "--download",
                 repo_id.trim(),
                 "-o",
@@ -453,8 +476,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
             json_get_str(&body, "output").unwrap_or_else(|| "models/converted.rny".to_string());
         let hot_layers = json_get_usize(&body, "hot_layers", 2);
 
-        let mut cmd = Command::new("python");
-        cmd.arg("tools/rny_convert.py");
+        let conv_script = resolve_asset_path(&root, "tools/rny_convert.py");
+        let mut cmd = python_command(&root);
+        cmd.arg(conv_script);
         if let Some(pr) = preset.filter(|s| !s.is_empty()) {
             cmd.args(["--preset", &pr]);
         } else if let Some(hf) = hf_repo.filter(|s| !s.is_empty()) {
@@ -497,8 +521,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
     }
 
     if method == "POST" && path == "/api/compare_suite" {
-        let mut child = match Command::new("python")
-            .args(["tools/compare_suite.py"])
+        let suite_script = resolve_asset_path(&root, "tools/compare_suite.py");
+        let mut child = match python_command(&root)
+            .arg(suite_script)
             .current_dir(&root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -545,8 +570,10 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
     }
 
     if method == "POST" && path == "/api/compare" {
-        let out = Command::new("python")
-            .args(["tools/compare_runtimes.py", "--json"])
+        let cmp_script = resolve_asset_path(&root, "tools/compare_runtimes.py");
+        let out = python_command(&root)
+            .arg(cmp_script)
+            .arg("--json")
             .current_dir(&root)
             .output();
         match out {
@@ -780,10 +807,16 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
 }
 
 pub fn run_http_server(workspace_root: PathBuf, port: u16) -> std::io::Result<()> {
-    let addr = format!("127.0.0.1:{port}");
+    let host = std::env::var("RUNNY_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)?;
     let session = Arc::new(Mutex::new(RuntimeSession::new(workspace_root)));
-    println!("RUNNY Studio Server listening on http://{addr}");
+    println!(
+        "RUNNY v{} ({}/{}) Studio Server listening on http://{addr}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
     println!("Press Ctrl+C to stop.");
 
     for stream in listener.incoming().flatten() {

@@ -8,7 +8,9 @@ per-prompt outputs, latencies, tok/s, and aggregate summary statistics.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -17,8 +19,24 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+def find_runny_binary(repo_root: Path) -> Path:
+    bin_name = "runny.exe" if os.name == "nt" else "runny"
+    candidates = [
+        repo_root / "target" / "release" / bin_name,
+        repo_root / "target" / "x86_64-unknown-linux-musl" / "release" / bin_name,
+        repo_root / "target" / "aarch64-unknown-linux-musl" / "release" / bin_name,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    which = shutil.which("runny")
+    if which:
+        return Path(which)
+    return candidates[0]
+
+
 def run_runny_prompt(repo_root: Path, target: str, prompt: str, max_tokens: int) -> Dict[str, Any]:
-    exe = repo_root / "target" / "release" / "runny.exe"
+    exe = find_runny_binary(repo_root)
     if target == "preset:ultra_sparse_7b" or target == "preset:7b":
         # Run dedicated benchmark mode for 6.86B preset and also a run pass
         proc = subprocess.run(
@@ -60,7 +78,7 @@ def run_runny_prompt(repo_root: Path, target: str, prompt: str, max_tokens: int)
             if m_ms:
                 ms_pass = float(m_ms.group(1))
     return {
-        "runtime": "RUNNY v0.4 (AVX2)",
+        "runtime": "RUNNY v0.5",
         "model": target,
         "prompt": prompt,
         "tokens": tokens,
@@ -71,6 +89,9 @@ def run_runny_prompt(repo_root: Path, target: str, prompt: str, max_tokens: int)
 
 
 def run_ollama_prompt(model_tag: str, prompt: str, max_tokens: int) -> Dict[str, Any]:
+    ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    if not ollama_host.startswith(("http://", "https://")):
+        ollama_host = f"http://{ollama_host}"
     payload = json.dumps({
         "model": model_tag,
         "prompt": prompt,
@@ -78,7 +99,7 @@ def run_ollama_prompt(model_tag: str, prompt: str, max_tokens: int) -> Dict[str,
         "options": {"num_predict": max_tokens, "temperature": 0.0},
     }).encode("utf-8")
     req = urllib.request.Request(
-        "http://127.0.0.1:11434/api/generate",
+        f"{ollama_host}/api/generate",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",

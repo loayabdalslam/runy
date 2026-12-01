@@ -1,8 +1,17 @@
-# RUNNY — High-Throughput CPU Inference Runtime & Studio
+# RUNNY v0.5.0 — Cross-Platform CPU Inference Runtime & Studio (Linux & Windows)
 
-> **Multiplication-free `1.58-bit` AVX2 `VPSHUFB` LUTs, lossless `Q4_0` `VPMADDUBSW` kernels, L3-pinned hot tensors, and an Antigravity + Gemini-inspired local Studio UI.**
+> **Multiplication-free `1.58-bit` AVX2 `VPSHUFB` LUTs, lossless `Q4_0` `VPMADDUBSW` kernels, scalar ARM64/portable fallbacks, L3-pinned hot tensors, and an Antigravity + Gemini-inspired local Studio UI — now on both Linux (`x86_64` & `aarch64`) and Windows.**
 
-Built from scratch in **Rust** (`runny-lut`, `runny-format`, `runny-engine`, `runny-bench`) + **Python** (`tools/rny_convert.py`, `tools/hf_manager.py`, `tools/compare_suite.py`) for consumer hybrid x86-64 CPUs.
+Built from scratch in **Rust** (`runny-lut`, `runny-format`, `runny-engine`, `runny-bench`) + **Python** (`tools/rny_convert.py`, `tools/hf_manager.py`, `tools/compare_suite.py`) with zero external Rust crate dependencies.
+
+### What's New in `v0.5.0`
+- **Full Linux Support (`x86_64` + `aarch64`)**:
+  - Linux CPU topology & hybrid P-core / E-core detection via `/sys/devices/system/cpu/` + `/sys/devices/cpu_core/cpus` + `/sys/devices/cpu_atom/cpus` + thread affinity pinning via `sched_setaffinity`.
+  - Portable scalar LUT & `Q4_0` fallbacks for `aarch64` Linux and non-AVX2 `x86_64` VMs, with automatic runtime `AVX2` dispatch on `x86_64`.
+  - POSIX shell (`$SHELL` / `/bin/sh`) builtin terminal tool, `python3` auto-discovery, `/usr/share/ollama/.ollama/models` Linux Ollama path support, and configurable `--host` (`RUNNY_HOST`).
+  - Static `musl` cross-compilation targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) + GitHub Actions CI workflow.
+- **`RNY4` Streaming Converter & Gemma 3 (1B / 4B)**:
+  - Tensor-by-tensor streaming converter + SentencePiece tokenizer (`▁`) + Gemma 3 dual-RoPE, Q/K norms, and post-norms.
 
 ---
 
@@ -79,43 +88,52 @@ flowchart LR
 ```
 
 ### Workspace Layout
-* [`crates/runny-lut`](crates/runny-lut) — `1.58-bit` `VPSHUFB` lookup-table kernels (`i7` & `i6-FAST`) + lossless `Q4_0` `VPMADDUBSW` kernels
-* [`crates/runny-format`](crates/runny-format) — `RNY1`/`RNY2`/`RNY3` zero-copy aligned container format (`HotL3`/`ColdDram`, BPE vocab/merges, `SiLU`/`GeLU`/`ReLU²`, `rope_theta`, `rms_eps`)
-* [`crates/runny-engine`](crates/runny-engine) — Hybrid `PCorePool`, ByteLevel `BpeTokenizer`, `SparseMoEModel` runtime, `SuffixDrafter`, Builtin Tools, CLI, Interactive REPL, and HTTP/SSE server
+* [`crates/runny-lut`](crates/runny-lut) — `1.58-bit` `VPSHUFB` LUT kernels (`i7` & `i6-FAST`), lossless `Q4_0` `VPMADDUBSW` kernels, and portable scalar fallbacks
+* [`crates/runny-format`](crates/runny-format) — `RNY1`..`RNY4` zero-copy aligned container format (`HotL3`/`ColdDram`, BPE & SentencePiece vocab/merges, `SiLU`/`GeLU`/`ReLU²`, dual RoPE, `rms_eps`)
+* [`crates/runny-engine`](crates/runny-engine) — Cross-platform hybrid `PCorePool` (Linux `sched_setaffinity` + Windows `SetThreadAffinityMask`), `BpeTokenizer`, `SparseMoEModel`, `SuffixDrafter`, Builtin Tools, CLI, REPL, and HTTP/SSE server
 * [`crates/runny-bench`](crates/runny-bench) — CPU topology probe, L2/L3/DDR5 bandwidth benchmark, and microkernel profiler
-* [`tools/`](tools) — Universal converter (`rny_convert.py`), Hugging Face scanner & live downloader (`hf_manager.py`), and comparison suites (`compare_runtimes.py`, `compare_suite.py`)
+* [`tools/`](tools) — Streaming converter (`rny_convert.py`), Hugging Face + Ollama scanner & live downloader (`hf_manager.py`), and comparison suites (`compare_runtimes.py`, `compare_suite.py`)
 * [`ui/`](ui) — Antigravity + Gemini-inspired Studio web interface
+* [`scripts/build_linux.sh`](scripts/build_linux.sh) — Native Linux build & test helper
 
 ---
 
 ## Quickstart
 
-### 1. Build & Run Tests
+### Linux (`x86_64` / `aarch64`)
+
+```bash
+# 1. Build & run all workspace tests
+./scripts/build_linux.sh
+# or manually:
+RUSTFLAGS="-C target-cpu=native" cargo test --release
+RUSTFLAGS="-C target-cpu=native" cargo build --release --bin runny --bin runny-bench
+
+# 2. Convert a model (Hugging Face, Ollama local GGUF, Safetensors, PyTorch, ONNX)
+./target/release/runny convert --hf Qwen/Qwen2.5-0.5B-Instruct --quant q4 -o models/qwen2.5-0.5b-instruct.rny
+./target/release/runny convert ollama:gemma3:1b -o models/gemma3-1b.rny
+
+# 3. Run inference, inspect, terminal, or launch Studio UI
+./target/release/runny run models/qwen2.5-0.5b-instruct.rny -p "What is the capital of Egypt?"
+./target/release/runny inspect models/qwen2.5-0.5b-instruct.rny
+./target/release/runny terminal
+./target/release/runny serve --port 8420 --host 127.0.0.1
+```
+
+### Windows (`x86_64`)
+
 ```powershell
+# 1. Build & run tests
 cargo test --release
-cargo build --release --bin runny
-```
+cargo build --release --bin runny --bin runny-bench
 
-### 2. Convert Any Model to `.rny`
-```powershell
-# Pull & convert directly from Hugging Face (lossless Q4_0 + BPE tokenizer)
+# 2. Convert any model to .rny
 .\target\release\runny.exe convert --hf Qwen/Qwen2.5-0.5B-Instruct --quant q4 -o models\qwen2.5-0.5b-instruct.rny
-
-# Or convert local Safetensors / PyTorch / GGUF / ONNX
 .\target\release\runny.exe convert path\to\model.safetensors -o models\custom.rny
-```
 
-### 3. Run Inference, Terminal, Benchmarks, or Studio UI
-```powershell
-# Run real inference
+# 3. Run inference, inspect, terminal, or launch Studio UI
 .\target\release\runny.exe run models\qwen2.5-0.5b-instruct.rny -p "What is the capital of Egypt?"
-
-# Inspect .rny header & L3 cache placement
 .\target\release\runny.exe inspect models\qwen2.5-0.5b-instruct.rny
-
-# Launch interactive terminal with builtin tools
 .\target\release\runny.exe terminal
-
-# Launch local Studio UI at http://127.0.0.1:8420
 .\target\release\runny.exe serve --port 8420
 ```

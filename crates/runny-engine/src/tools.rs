@@ -178,12 +178,85 @@ pub fn tool_edit_file(root: &Path, rel: &str, target: &str, replacement: &str) -
     ))
 }
 
+/// Returns a cross-platform `Command` for running Python scripts (`python3` on Linux/macOS, `python` on Windows).
+pub fn python_command(root: &Path) -> Command {
+    if let Ok(custom) = std::env::var("RUNNY_PYTHON") {
+        if !custom.trim().is_empty() {
+            return Command::new(custom);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let candidates = [
+        root.join(".venv/Scripts/python.exe"),
+        PathBuf::from("python"),
+        PathBuf::from("python3"),
+    ];
+    #[cfg(not(target_os = "windows"))]
+    let candidates = [
+        root.join(".venv/bin/python3"),
+        root.join(".venv/bin/python"),
+        PathBuf::from("python3"),
+        PathBuf::from("python"),
+    ];
+    for cand in candidates {
+        if cand.is_absolute() && !cand.exists() {
+            continue;
+        }
+        if Command::new(&cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Command::new(cand);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    return Command::new("python");
+    #[cfg(not(target_os = "windows"))]
+    return Command::new("python3");
+}
+
+/// Resolves a workspace asset path (e.g. `tools/rny_convert.py`, `ui/index.html`) checking
+/// `root` first, then `RUNNY_HOME`, then next to the `runny` executable.
+pub fn resolve_asset_path(root: &Path, rel: &str) -> PathBuf {
+    let direct = root.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(home) = std::env::var("RUNNY_HOME") {
+        let p = PathBuf::from(home).join(rel);
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let p = anc.join(rel);
+            if p.exists() {
+                return p;
+            }
+        }
+    }
+    direct
+}
+
 pub fn tool_run_terminal(root: &Path, command: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
     let out = Command::new("powershell")
         .args(["-NoProfile", "-Command", command])
         .current_dir(root)
         .output()
         .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "windows"))]
+    let out = {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        Command::new(shell)
+            .args(["-c", command])
+            .current_dir(root)
+            .output()
+            .map_err(|e| e.to_string())?
+    };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let code = out.status.code().unwrap_or(-1);

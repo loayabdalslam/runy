@@ -1,31 +1,37 @@
 use runny_engine::model::{run_speculative_decode, EngineState, SparseMoEModel};
 use runny_engine::pool::PCorePool;
 use runny_engine::server::{run_http_server, RuntimeSession};
-use runny_engine::tools::{tool_grep_search, tool_inspect_rny, tool_list_files, tool_read_file};
+use runny_engine::tools::{
+    python_command, resolve_asset_path, tool_grep_search, tool_inspect_rny, tool_list_files,
+    tool_read_file,
+};
 use runny_format::ModelConfig;
 use std::env;
 use std::io::{self, Write};
-use std::process::Command;
 use std::time::Instant;
 
 fn print_help() {
     println!(
-        r#"RUNNY v0.3 — Ultra-Sparse 1.58-bit CPU Inference Runtime & CLI
+        r#"RUNNY v{} ({}/{}) — Ultra-Sparse 1.58-bit & Lossless Q4_0 CPU Inference Runtime & CLI
 
 USAGE:
   runny <command> [options]
 
 COMMANDS:
   bench                              Run 6.86B Sparse-MoE hardware & decode benchmark
-  convert <input> -o <out.rny>       Convert Safetensors/HF/PyTorch/GGUF/ONNX -> .rny
+  convert <input> -o <out.rny>       Convert Safetensors/HF/PyTorch/GGUF/ONNX/Ollama -> .rny
   convert --preset <name> -o <out>   Export preset (mini_test | ultra_sparse_7b_demo)
-  inspect <file.rny>                 Inspect RNY1/RNY2 header, tensor placement, Hot-L3 budget
+  inspect <file.rny>                 Inspect RNY1..RNY4 header, tensor placement, Hot-L3 budget
   run <target> -p "<prompt>"         Run inference on <.rny | preset:7b | preset:mini>
     [--max-tokens N] [--no-spec] [--no-early-exit] [--no-oracle]
-  compare [--ollama-model NAME]      Compare 7B CPU performance (PyTorch, ORT, Ollama, RUNNY)
+  compare [--ollama-model NAME]      Compare CPU performance (PyTorch, ORT, Ollama, RUNNY)
   terminal | repl                    Launch interactive RUNNY terminal shell + builtin tools
-  serve [--port 8420]                Launch local HTTP+SSE Studio server for Web UI
-  help                               Show this help message"#
+  serve [--port 8420] [--host IP]    Launch local HTTP+SSE Studio server for Web UI
+  version | -V | --version           Print version and platform details
+  help                               Show this help message"#,
+        env!("CARGO_PKG_VERSION"),
+        env::consts::OS,
+        env::consts::ARCH
     );
 }
 
@@ -36,7 +42,12 @@ fn cmd_bench() {
     let active_full = cfg.active_parameters_full_depth();
 
     println!("==================================================================");
-    println!("  RUNNY v0.3 — Ultra-Sparse 7B CPU 1.58-bit Inference Runtime");
+    println!(
+        "  RUNNY v{} ({}/{}) — Ultra-Sparse 7B CPU Inference Runtime",
+        env!("CARGO_PKG_VERSION"),
+        env::consts::OS,
+        env::consts::ARCH
+    );
     println!("==================================================================");
     println!(
         "Hardware : {} P-cores (active pool), {} E-cores",
@@ -106,8 +117,10 @@ fn cmd_bench() {
 }
 
 fn cmd_convert(args: &[String]) {
-    let status = Command::new("python")
-        .arg("tools/rny_convert.py")
+    let root = env::current_dir().unwrap();
+    let script = resolve_asset_path(&root, "tools/rny_convert.py");
+    let status = python_command(&root)
+        .arg(script)
         .args(args)
         .status()
         .expect("Failed to invoke python tools/rny_convert.py");
@@ -214,8 +227,10 @@ fn cmd_run(args: &[String]) {
 }
 
 fn cmd_compare(args: &[String]) {
-    let status = Command::new("python")
-        .arg("tools/compare_runtimes.py")
+    let root = env::current_dir().unwrap();
+    let script = resolve_asset_path(&root, "tools/compare_runtimes.py");
+    let status = python_command(&root)
+        .arg(script)
         .args(args)
         .status()
         .expect("Failed to invoke python tools/compare_runtimes.py");
@@ -349,14 +364,33 @@ fn main() {
         "terminal" | "repl" => cmd_terminal(),
         "serve" => {
             let mut port = 8420u16;
-            if args.len() >= 4 && args[2] == "--port" {
-                port = args[3].parse().unwrap_or(8420);
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" if i + 1 < args.len() => {
+                        port = args[i + 1].parse().unwrap_or(8420);
+                        i += 2;
+                    }
+                    "--host" if i + 1 < args.len() => {
+                        env::set_var("RUNNY_HOST", &args[i + 1]);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
             }
             let root = env::current_dir().unwrap();
             if let Err(e) = run_http_server(root, port) {
                 eprintln!("Server error: {e}");
                 std::process::exit(1);
             }
+        }
+        "version" | "-V" | "--version" => {
+            println!(
+                "runny {} ({}/{})",
+                env!("CARGO_PKG_VERSION"),
+                env::consts::OS,
+                env::consts::ARCH
+            );
         }
         "help" | "-h" | "--help" => print_help(),
         other => {

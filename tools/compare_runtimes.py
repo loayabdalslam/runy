@@ -12,11 +12,30 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import platform
+import shutil
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
+
+
+def find_runny_binary(repo_root: Path) -> Path:
+    bin_name = "runny.exe" if os.name == "nt" else "runny"
+    candidates = [
+        repo_root / "target" / "release" / bin_name,
+        repo_root / "target" / "x86_64-unknown-linux-musl" / "release" / bin_name,
+        repo_root / "target" / "aarch64-unknown-linux-musl" / "release" / bin_name,
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    which = shutil.which("runny")
+    if which:
+        return Path(which)
+    return candidates[0]
 
 
 def bench_pytorch_7b() -> List[Dict[str, Any]]:
@@ -154,8 +173,11 @@ def bench_onnxruntime_7b() -> Dict[str, Any]:
 
 
 def bench_ollama(model_name: str | None = None) -> Dict[str, Any] | None:
+    ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    if not ollama_host.startswith(("http://", "https://")):
+        ollama_host = f"http://{ollama_host}"
     try:
-        req = urllib.request.Request("http://127.0.0.1:11434/api/tags", method="GET")
+        req = urllib.request.Request(f"{ollama_host}/api/tags", method="GET")
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             tags = json.loads(resp.read().decode("utf-8"))
         models = [m["name"] for m in tags.get("models", [])]
@@ -174,7 +196,7 @@ def bench_ollama(model_name: str | None = None) -> Dict[str, Any] | None:
             "options": {"num_predict": 24, "temperature": 0.0},
         }).encode("utf-8")
         req2 = urllib.request.Request(
-            "http://127.0.0.1:11434/api/generate",
+            f"{ollama_host}/api/generate",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -198,7 +220,7 @@ def bench_ollama(model_name: str | None = None) -> Dict[str, Any] | None:
 
 
 def bench_runny_cli(repo_root: Path) -> List[Dict[str, Any]]:
-    exe = repo_root / "target" / "release" / "runny.exe"
+    exe = find_runny_binary(repo_root)
     if not exe.exists():
         return []
     proc = subprocess.run([str(exe), "bench"], cwd=str(repo_root), capture_output=True, text=True, timeout=90)
@@ -214,12 +236,12 @@ def bench_runny_cli(repo_root: Path) -> List[Dict[str, Any]]:
                 tok_s = float(metrics[0].replace("tok/s", "").strip())
                 ms_pass = float(metrics[1].replace("ms/pass", "").strip())
                 rows.append({
-                    "runtime": "RUNNY v0.3 (AVX2 VPSHUFB 1.58-bit)",
+                    "runtime": "RUNNY v0.5 (1.58-bit LUT)",
                     "model": f"6.86B Ultra-Sparse MoE — {label}",
                     "ram_gb": 1.64,
                     "ms_per_pass": round(ms_pass, 2),
                     "tok_per_sec": round(tok_s, 2),
-                    "notes": "Real 1.64 GB packed weights in RAM, 6 P-cores Spin-Pool",
+                    "notes": f"Real 1.64 GB packed weights in RAM ({platform.system()}/{platform.machine()})",
                 })
     return rows
 

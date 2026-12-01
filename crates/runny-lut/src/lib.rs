@@ -19,6 +19,7 @@ pub const K_TILE: usize = 8;
 pub const BYTES_PER_TILE: usize = 32;
 /// Flush `i16` accumulators to `i32` every `FLUSH_KTILES` (64 * 8 = 512 weights).
 /// Max partial sum per tile = 4 pairs * 126 = 504; 64 * 504 = 32,256 <= 32,767 (`i16::MAX`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const FLUSH_KTILES: usize = 64;
 
 #[inline(always)]
@@ -371,6 +372,53 @@ pub fn gemv_m1_range(
     }
 }
 
+/// Exact scalar LUT fallback for ARM64 and non-AVX2 x86_64 Linux/macOS targets.
+unsafe fn gemv_m1_lut_scalar_range_ptr(
+    w: &PackedTernaryMatrix,
+    lut: &ActivationLut,
+    nt_start: usize,
+    nt_end: usize,
+    out_ptr: *mut i32,
+) {
+    let l_lo = &lut.lut_lo;
+    let l_hi = &lut.lut_hi;
+    for nt in nt_start..nt_end {
+        let row_base = nt * N_TILE;
+        let rem_rows = w.rows.saturating_sub(row_base).min(N_TILE);
+        let mut acc = [0i32; N_TILE];
+        for kt in 0..w.k_tiles {
+            let wp = w.tile_ptr(nt, kt);
+            let lo = &l_lo[kt].0;
+            let hi = &l_hi[kt].0;
+            for r in 0..rem_rows {
+                let b0 = *wp.add(r);
+                let b1 = *wp.add(16 + r);
+                acc[r] += lo[(b0 & 0x0F) as usize] as i32
+                    + hi[((b0 >> 4) & 0x0F) as usize] as i32
+                    + lo[16 + (b1 & 0x0F) as usize] as i32
+                    + hi[16 + ((b1 >> 4) & 0x0F) as usize] as i32;
+            }
+        }
+        for r in 0..rem_rows {
+            *out_ptr.add(row_base + r) = acc[r];
+        }
+    }
+}
+
+/// Exact scalar multi-token LUT fallback for ARM64 and non-AVX2 targets.
+unsafe fn gemm_multi_token_lut_scalar_range_ptr(
+    w: &PackedTernaryMatrix,
+    luts: &[ActivationLut],
+    nt_start: usize,
+    nt_end: usize,
+    out_ptr: *mut i32,
+    out_stride: usize,
+) {
+    for (m, lut) in luts.iter().enumerate() {
+        gemv_m1_lut_scalar_range_ptr(w, lut, nt_start, nt_end, out_ptr.add(m * out_stride));
+    }
+}
+
 /// # Safety
 /// Caller must guarantee `[nt_start * N_TILE .. min(nt_end * N_TILE, w.rows)]` in `out_ptr`
 /// is valid and disjoint from concurrent writers.
@@ -389,8 +437,8 @@ pub unsafe fn gemv_m1_range_ptr(
             return;
         }
     }
-    let _ = (lut, nt_start, nt_end, out_ptr, non_temporal_prefetch, w);
-    panic!("AVX2 is required");
+    let _ = non_temporal_prefetch;
+    gemv_m1_lut_scalar_range_ptr(w, lut, nt_start, nt_end, out_ptr);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -515,8 +563,8 @@ pub unsafe fn gemm_multi_token_range_ptr(
             return;
         }
     }
-    let _ = (w, luts, nt_start, nt_end, out_ptr, out_stride, non_temporal_prefetch);
-    panic!("AVX2 is required");
+    let _ = non_temporal_prefetch;
+    gemm_multi_token_lut_scalar_range_ptr(w, luts, nt_start, nt_end, out_ptr, out_stride);
 }
 
 /// Fast 6-bit (`x in [-31, +31]`) multi-token kernel: adds `v_lo + v_hi` in `i8` before widening to `i16`.
@@ -548,8 +596,8 @@ pub unsafe fn gemm_multi_token_i6_range_ptr(
             return;
         }
     }
-    let _ = (w, luts, nt_start, nt_end, out_ptr, out_stride, non_temporal_prefetch);
-    panic!("AVX2 is required");
+    let _ = non_temporal_prefetch;
+    gemm_multi_token_lut_scalar_range_ptr(w, luts, nt_start, nt_end, out_ptr, out_stride);
 }
 
 #[cfg(target_arch = "x86_64")]

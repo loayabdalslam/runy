@@ -364,17 +364,17 @@ Write a 3-line Python function to compute Fibonacci numbers.</textarea>
         <div class="terminal-head">
           <div class="terminal-title">
             <span class="terminal-dot"></span>
-            <span>Terminal · PowerShell / RUNNY CLI</span>
+            <span>Terminal · Shell / RUNNY CLI</span>
           </div>
           <div class="terminal-actions">
             <button class="button-ghost-sm" id="btnClearTerm">Clear</button>
             <button class="button-ghost-sm" id="btnCloseTerm">Hide</button>
           </div>
         </div>
-        <div class="terminal-output" id="termOutput">RUNNY Terminal ready. Try: .\target\release\runny.exe inspect models/mini_test.rny</div>
+        <div class="terminal-output" id="termOutput">RUNNY Terminal ready. Try: runny inspect models/mini_test.rny</div>
         <div class="terminal-input-row">
           <span class="mono prompt-ps">PS&gt;</span>
-          <input class="terminal-input" id="termInput" type="text" placeholder="Enter PowerShell or runny command..." />
+          <input class="terminal-input" id="termInput" type="text" placeholder="Enter shell or runny command..." />
           <button class="button-secondary sm" id="btnRunTerm">Execute</button>
         </div>
       </div>
@@ -411,13 +411,14 @@ Write a 3-line Python function to compute Fibonacci numbers.</textarea>
         </div>
       </div>
       <div style="margin-top:20px;">
-        <div class="sidebar-section-label" style="padding-left:0;">RUNNY CLI Quick Reference</div>
-        <div class="code-block" style="margin-top:8px;">.\target\release\runny.exe convert model.safetensors -o models\7b.rny
-.\target\release\runny.exe inspect models\mini_test.rny
-.\target\release\runny.exe run models\mini_test.rny -p "Explain cache locality"
-.\target\release\runny.exe compare
-.\target\release\runny.exe terminal
-.\target\release\runny.exe serve --port 8420</div>
+        <div class="sidebar-section-label" style="padding-left:0;">RUNNY CLI Quick Reference (Linux &amp; Windows)</div>
+        <div class="code-block" style="margin-top:8px;"># Linux: ./target/release/runny | Windows: .\target\release\runny.exe
+./target/release/runny convert --hf Qwen/Qwen2.5-0.5B-Instruct --quant q4 -o models/qwen2.5-0.5b-instruct.rny
+./target/release/runny inspect models/mini_test.rny
+./target/release/runny run models/mini_test.rny -p "Explain cache locality"
+./target/release/runny compare
+./target/release/runny terminal
+./target/release/runny serve --port 8420</div>
       </div>
     </div>
   </div>

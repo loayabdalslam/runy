@@ -115,8 +115,11 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
 
     ollama_models: List[str] = []
     ollama_details: List[Dict[str, Any]] = []
+    ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    if not ollama_host.startswith(("http://", "https://")):
+        ollama_host = f"http://{ollama_host}"
     try:
-        with urllib.request.urlopen("http://127.0.0.1:11434/api/tags", timeout=1.0) as resp:
+        with urllib.request.urlopen(f"{ollama_host}/api/tags", timeout=1.0) as resp:
             tags = json.loads(resp.read().decode("utf-8"))
             for m in tags.get("models", []):
                 name = m["name"]

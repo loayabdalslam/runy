@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 let lastConvertedPath = null;
 let currentTab = 'chat';
 let chatMessages = [];
+let activeModelName = '';
 const HISTORY_KEY = 'runny_recent_chats_v1';
 
 // -----------------------------
@@ -210,14 +211,33 @@ function escapeHtml(str) {
 // -----------------------------
 // System, Models & Workspace API
 // -----------------------------
+function syncActiveModelHighlight() {
+  const sel = $('selectModel');
+  if (sel && activeModelName && [...sel.options].some((o) => o.value === activeModelName)) {
+    sel.value = activeModelName;
+  }
+  document.querySelectorAll('#modelList .sidebar-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.modelPath === activeModelName);
+  });
+}
+
 async function refreshSystem() {
   try {
     const res = await fetch('/api/system');
     const sys = await res.json();
+    activeModelName = sys.model_name || '';
     $('navModelBadge').textContent = sys.model_name;
-    $('hwStatusStrip').textContent = `${sys.p_cores}P + ${sys.e_cores}E · ${(sys.total_params / 1e6).toFixed(1)}M params · ${sys.ram_mb.toFixed(1)} MB RAM`;
-    $('sidebarHwName').textContent = `${sys.p_cores}P + ${sys.e_cores}E CPU`;
-    $('sidebarHwTier').textContent = `${sys.ram_mb.toFixed(1)} MB · ${sys.n_layers}L`;
+    const plat = sys.os ? `${sys.os}/${sys.arch || ''}` : 'CPU';
+    const ver = sys.version ? `v${sys.version} · ` : '';
+    $('hwStatusStrip').textContent = `${ver}${plat} · ${sys.p_cores}P + ${sys.e_cores}E · ${(sys.total_params / 1e6).toFixed(1)}M params · ${sys.ram_mb.toFixed(1)} MB RAM`;
+    $('sidebarHwName').textContent = `${sys.p_cores}P + ${sys.e_cores}E · ${(sys.os || 'CPU').toUpperCase()}`;
+    $('sidebarHwTier').textContent = `${sys.simd || 'LUT'} · ${sys.ram_mb.toFixed(1)} MB`;
+    const promptEl = document.querySelector('.prompt-ps');
+    if (promptEl && sys.os && sys.os !== 'windows') {
+      promptEl.textContent = '$';
+      if ($('termInput')) $('termInput').placeholder = 'Enter bash/sh or runny command...';
+    }
+    syncActiveModelHighlight();
 
     const toolList = $('toolList');
     toolList.innerHTML = '';
@@ -259,12 +279,13 @@ async function refreshModelsAndFiles() {
       }
       const btn = document.createElement('button');
       btn.className = 'sidebar-item';
+      btn.dataset.modelPath = f.path;
       btn.innerHTML = `<span>${escapeHtml(f.path)}</span><span class="sidebar-item-meta">${f.size_mb}M</span>`;
       btn.onclick = async () => {
         if (f.path.endsWith('.rny')) {
           await loadModel(f.path);
-          const insp = await callTool('inspect_rny', { path: f.path });
-          showViewer(`RNY Header: ${f.path}`, JSON.stringify(insp, null, 2));
+          if (currentTab !== 'chat') switchTab('chat');
+          $('promptInput').focus();
         } else {
           $('convInput').value = f.path;
           switchTab('converter');
@@ -276,6 +297,7 @@ async function refreshModelsAndFiles() {
     if ([...sel.options].some((o) => o.value === currentVal)) {
       sel.value = currentVal;
     }
+    syncActiveModelHighlight();
 
     const files = await callTool('list_files', { path: '.' });
     const fileList = $('fileList');
