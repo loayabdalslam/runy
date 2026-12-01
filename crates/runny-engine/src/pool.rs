@@ -1,9 +1,10 @@
-//! Persistent hybrid P-core / E-core thread pool using Windows thread affinity and lock-free spin barriers.
+//! Persistent CPU worker pool with Windows hybrid-core affinity.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GetLogicalProcessorInformationEx(
@@ -16,7 +17,9 @@ extern "system" {
     fn SetThreadPriority(thread_handle: isize, priority: i32) -> i32;
 }
 
+#[cfg(windows)]
 const RELATION_PROCESSOR_CORE: u32 = 0;
+#[cfg(windows)]
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
 #[derive(Clone, Debug)]
@@ -25,6 +28,7 @@ pub struct CoreTopology {
     pub e_core_masks: Vec<usize>,
 }
 
+#[cfg(windows)]
 pub fn detect_topology() -> CoreTopology {
     let mut len: u32 = 0;
     unsafe {
@@ -83,6 +87,7 @@ pub fn detect_topology() -> CoreTopology {
     }
 }
 
+#[cfg(windows)]
 pub fn pin_thread(mask: usize, high_priority: bool) {
     unsafe {
         let h = GetCurrentThread();
@@ -94,6 +99,19 @@ pub fn pin_thread(mask: usize, high_priority: bool) {
         }
     }
 }
+
+#[cfg(not(windows))]
+pub fn detect_topology() -> CoreTopology {
+    let threads = thread::available_parallelism().map_or(1, usize::from);
+    CoreTopology {
+        // The OS schedules workers within the process's allowed CPU set.
+        p_core_masks: vec![0; threads],
+        e_core_masks: vec![],
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pin_thread(_mask: usize, _high_priority: bool) {}
 
 #[repr(align(64))]
 struct CacheAlignedAtomicUsize(AtomicUsize);

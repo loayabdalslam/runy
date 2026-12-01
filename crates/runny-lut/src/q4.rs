@@ -80,6 +80,20 @@ impl PackedQ4Matrix {
         }
     }
 
+    pub fn dequantize_row(&self, row: usize, output: &mut [f32]) {
+        assert!(row < self.rows);
+        assert_eq!(output.len(), self.cols);
+        let first_block = row * self.n_blocks;
+        for (column, value) in output.iter_mut().enumerate() {
+            let block = first_block + column / Q4_BLOCK;
+            let nibble = column % Q4_BLOCK;
+            let byte = self.data[block * Q4_BYTES_PER_BLOCK + nibble % Q4_BYTES_PER_BLOCK];
+            let shift = 4 * (nibble / Q4_BYTES_PER_BLOCK);
+            let quantized = ((byte >> shift) & 0x0f) as f32 - 8.0;
+            *value = quantized * self.scales[block];
+        }
+    }
+
     pub fn from_packed_parts(rows: usize, cols: usize, data: Vec<u8>, scales: Vec<f32>) -> Self {
         let padded_cols = cols.div_ceil(Q4_BLOCK) * Q4_BLOCK;
         let n_blocks = padded_cols / Q4_BLOCK;
@@ -292,6 +306,25 @@ unsafe fn q4_gemm_avx2_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dequantizes_embedding_row_with_signed_scales() {
+        let matrix = PackedQ4Matrix::from_packed_parts(
+            2,
+            34,
+            vec![0xA7; 64],
+            vec![-0.5, 2.0, 4.0, 1.0],
+        );
+        let mut row = [0.0; 34];
+        matrix.dequantize_row(0, &mut row);
+        assert_eq!(&row[..16], &[0.5; 16]);
+        assert_eq!(&row[16..32], &[-1.0; 16]);
+        assert_eq!(&row[32..], &[-2.0; 2]);
+        matrix.dequantize_row(1, &mut row);
+        assert_eq!(&row[..16], &[-4.0; 16]);
+        assert_eq!(&row[16..32], &[8.0; 16]);
+        assert_eq!(&row[32..], &[-1.0; 2]);
+    }
 
     #[test]
     fn test_q4_avx2_matches_scalar_m1_and_m8() {
