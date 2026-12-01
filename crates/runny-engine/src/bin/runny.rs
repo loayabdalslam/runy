@@ -1,5 +1,8 @@
-use runny_engine::model::{run_speculative_decode, EngineState, SparseMoEModel};
+use runny_engine::model::{
+    run_speculative_decode, run_speculative_decode_streaming_racore, EngineState, SparseMoEModel,
+};
 use runny_engine::pool::PCorePool;
+use runny_engine::racore::{the1_discover, RacoreConfig};
 use runny_engine::server::{run_http_server, RuntimeSession};
 use runny_engine::tools::{
     python_command, resolve_asset_path, tool_grep_search, tool_inspect_rny, tool_list_files,
@@ -23,7 +26,8 @@ COMMANDS:
   convert --preset <name> -o <out>   Export preset (mini_test | ultra_sparse_7b_demo)
   inspect <file.rny>                 Inspect RNY1..RNY4 header, tensor placement, Hot-L3 budget
   run <target> -p "<prompt>"         Run inference on <.rny | preset:7b | preset:mini>
-    [--max-tokens N] [--no-spec] [--no-early-exit] [--no-oracle]
+    [--max-tokens N] [--racore] [--no-spec] [--no-early-exit] [--no-oracle]
+  the1 [--vars m,a] --data "..."     Run native The1 (racore) inductive law discovery
   compare [--ollama-model NAME]      Compare CPU performance (PyTorch, ORT, Ollama, RUNNY)
   terminal | repl                    Launch interactive RUNNY terminal shell + builtin tools
   serve [--port 8420] [--host IP]    Launch local HTTP+SSE Studio server for Web UI
@@ -142,7 +146,7 @@ fn cmd_inspect(path: &str) {
 
 fn cmd_run(args: &[String]) {
     if args.is_empty() {
-        eprintln!("Usage: runny run <target.rny|preset:7b|preset:mini> -p \"<prompt>\"");
+        eprintln!("Usage: runny run <target.rny|preset:7b|preset:mini> -p \"<prompt>\" [--racore]");
         std::process::exit(1);
     }
     let target = &args[0];
@@ -151,6 +155,7 @@ fn cmd_run(args: &[String]) {
     let mut speculative = true;
     let mut early_exit = false;
     let mut oracle = false;
+    let mut racore = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -162,6 +167,10 @@ fn cmd_run(args: &[String]) {
             "--max-tokens" | "-n" if i + 1 < args.len() => {
                 max_tokens = args[i + 1].parse().unwrap_or(64);
                 i += 2;
+            }
+            "--racore" => {
+                racore = true;
+                i += 1;
             }
             "--no-spec" => {
                 speculative = false;
@@ -187,20 +196,26 @@ fn cmd_run(args: &[String]) {
     }
 
     println!(
-        "Loaded: {} | Params: {:.2}M | RAM: {:.2} MB",
+        "Loaded: {} | Params: {:.2}M | RAM: {:.2} MB{}",
         sess.model_name,
         sess.model.config.total_parameters() as f64 / 1e6,
-        sess.model.packed_weight_bytes() as f64 / (1024.0 * 1024.0)
+        sess.model.packed_weight_bytes() as f64 / (1024.0 * 1024.0),
+        if racore { " | Mode: The1 Racore" } else { "" }
     );
     let ids = sess.model.encode_prompt(&prompt);
     let draft_len = if !sess.model.is_synthetic && sess.model.lm_head.is_q4() && !oracle {
-        0
+        if speculative { 4 } else { 0 }
     } else if speculative {
         15
     } else {
         0
     };
-    let (gen_ids, tel) = run_speculative_decode(
+    let racore_cfg = if racore {
+        RacoreConfig::balanced()
+    } else {
+        RacoreConfig::off()
+    };
+    let (gen_ids, tel) = run_speculative_decode_streaming_racore(
         &sess.pool,
         &sess.model,
         &mut sess.state,
@@ -210,6 +225,8 @@ fn cmd_run(args: &[String]) {
         if early_exit { 10.0 } else { 0.0 },
         speculative && oracle,
         true,
+        racore_cfg,
+        |_| true,
     );
     print!("Output: ");
     for &id in &gen_ids {
@@ -224,6 +241,50 @@ fn cmd_run(args: &[String]) {
         tel.avg_layers_per_pass,
         tel.avg_accepted_per_pass
     );
+}
+
+fn cmd_the1(args: &[String]) {
+    let mut vars = "m,v".to_string();
+    let mut data = "1,2,2; 2,3,9; 0.5,4,4; 3,1.5,3.375; 2.5,2.5,7.8125".to_string();
+    let mut target = "E_k".to_string();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--vars" if i + 1 < args.len() => {
+                vars = args[i + 1].clone();
+                i += 2;
+            }
+            "--data" if i + 1 < args.len() => {
+                data = args[i + 1].clone();
+                i += 2;
+            }
+            "--target" if i + 1 < args.len() => {
+                target = args[i + 1].clone();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let var_list: Vec<String> = vars.split(',').map(|s| s.trim().to_string()).collect();
+    let mut x_rows = Vec::new();
+    let mut y_vals = Vec::new();
+    for line in data.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let nums: Vec<f64> = line
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            y_vals.push(*nums.last().unwrap());
+            x_rows.push(nums[..nums.len() - 1].to_vec());
+        }
+    }
+    let res = the1_discover(&x_rows, &y_vals, &var_list, &target, 0.04);
+    println!("The1 (racore) Symbolic World Model Discovery:");
+    println!("  Equation   : {}", res.equation);
+    println!("  LaTeX      : {}", res.latex);
+    println!("  Train R^2  : {:.6}", res.train_r2);
+    println!("  RMSE       : {:.6}", res.rmse);
+    println!("  Complexity : {} (solved in {:.3} ms)", res.complexity, res.elapsed_ms);
 }
 
 fn cmd_compare(args: &[String]) {
@@ -360,6 +421,7 @@ fn main() {
             cmd_inspect(&args[2]);
         }
         "run" => cmd_run(&args[2..]),
+        "the1" => cmd_the1(&args[2..]),
         "compare" => cmd_compare(&args[2..]),
         "terminal" | "repl" => cmd_terminal(),
         "serve" => {

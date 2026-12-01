@@ -165,6 +165,7 @@ function syncFlagsUI() {
 
   const tags = [];
   if ($('chkSpec').checked) tags.push('M=16');
+  if ($('chkRacore') && $('chkRacore').checked) tags.push('The1 Racore');
   if ($('chkEarlyExit').checked) tags.push('Early-Exit');
   if ($('chkFastI6').checked) tags.push('i6-FAST');
   if (toolsOn) tags.push('Tools');
@@ -181,8 +182,8 @@ $('modeTaskBtn').addEventListener('click', () => {
   syncFlagsUI();
 });
 
-['chkSpec', 'chkEarlyExit', 'chkFastI6', 'chkTools', 'chkOracle'].forEach((id) => {
-  $(id).addEventListener('change', syncFlagsUI);
+['chkSpec', 'chkRacore', 'chkEarlyExit', 'chkFastI6', 'chkTools', 'chkOracle'].forEach((id) => {
+  if ($(id)) $(id).addEventListener('change', syncFlagsUI);
 });
 
 $('btnToggleOptions').addEventListener('click', (e) => {
@@ -367,6 +368,13 @@ async function runSidebarTool(toolName) {
     openTerminal();
   } else if (toolName === 'edit_file') {
     showViewer('Tool: edit_file', 'Available via POST /api/tool {"tool":"edit_file","path":"...","target":"...","replacement":"..."}');
+  } else if (toolName === 'the1_discover') {
+    const vars = prompt('The1 Symbolic Variables (comma-separated):', 'm,v');
+    if (!vars) return;
+    const data = prompt('Observation rows (x1,x2,y; ...):', '1,2,2; 2,3,9; 0.5,4,4; 3,1.5,3.375; 2.5,2.5,7.8125');
+    if (!data) return;
+    const res = await callTool('the1_discover', { vars, data, target: 'y' });
+    showViewer('Tool: the1_discover (racore/The1)', JSON.stringify(res, null, 2));
   }
 }
 
@@ -485,6 +493,7 @@ async function sendPrompt() {
         prompt: promptText,
         max_tokens: 128,
         speculative: $('chkSpec').checked,
+        racore: $('chkRacore') ? $('chkRacore').checked : false,
         early_exit: $('chkEarlyExit').checked,
         fast_i6: $('chkFastI6').checked,
         agent_tools: $('chkTools').checked,

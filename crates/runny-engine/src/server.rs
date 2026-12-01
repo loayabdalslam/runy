@@ -1,10 +1,11 @@
 //! Pure-Rust HTTP/1.1 + SSE server powering the RUNNY Antigravity/Gemini Studio UI.
 
-use crate::model::{run_speculative_decode_streaming, EngineState, SparseMoEModel};
+use crate::model::{run_speculative_decode_streaming_racore, EngineState, SparseMoEModel};
 use crate::pool::PCorePool;
+use crate::racore::RacoreConfig;
 use crate::tools::{
     json_escape, python_command, resolve_asset_path, tool_edit_file, tool_grep_search,
-    tool_inspect_rny, tool_list_files, tool_read_file, tool_run_terminal,
+    tool_inspect_rny, tool_list_files, tool_read_file, tool_run_terminal, tool_the1_discover,
 };
 use runny_format::ModelConfig;
 use std::fs;
@@ -108,7 +109,7 @@ impl RuntimeSession {
             std::env::consts::ARCH
         };
         format!(
-            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\",\"p_cores\":{},\"e_cores\":{},\"model_name\":\"{}\",\"source_format\":\"{}\",\"total_params\":{},\"active_params_full\":{},\"ram_mb\":{:.2},\"n_layers\":{},\"n_experts\":{},\"d_model\":{},\"vocab_size\":{},\"tools\":[\"list_files\",\"read_file\",\"grep_search\",\"edit_file\",\"run_terminal\",\"inspect_rny\",\"convert_model\",\"benchmark_compare\"]}}",
+            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\",\"p_cores\":{},\"e_cores\":{},\"model_name\":\"{}\",\"source_format\":\"{}\",\"total_params\":{},\"active_params_full\":{},\"ram_mb\":{:.2},\"n_layers\":{},\"n_experts\":{},\"d_model\":{},\"vocab_size\":{},\"tools\":[\"list_files\",\"read_file\",\"grep_search\",\"edit_file\",\"run_terminal\",\"inspect_rny\",\"convert_model\",\"benchmark_compare\",\"the1_discover\"]}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -633,6 +634,12 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
                 let p = json_get_str(&body, "path").unwrap_or_default();
                 tool_inspect_rny(&root, &p)
             }
+            "the1_discover" => {
+                let vars = json_get_str(&body, "vars").unwrap_or_else(|| "m,v".to_string());
+                let rows = json_get_str(&body, "data").unwrap_or_else(|| "1,2,2; 2,3,9; 0.5,4,4; 3,1.5,3.375; 2.5,2.5,7.8125".to_string());
+                let target = json_get_str(&body, "target").unwrap_or_else(|| "E_k".to_string());
+                tool_the1_discover(&vars, &rows, &target)
+            }
             _ => Err(format!("Unknown builtin tool: {tool}")),
         };
         match res {
@@ -653,6 +660,7 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
         let speculative = json_get_bool(&body, "speculative", true);
         let early_exit = json_get_bool(&body, "early_exit", true);
         let fast_i6 = json_get_bool(&body, "fast_i6", true);
+        let racore_on = json_get_bool(&body, "racore", false);
         let agent_tools = json_get_bool(&body, "agent_tools", true);
         let high_accept_sim = json_get_bool(&body, "high_accept_sim", true);
 
@@ -730,9 +738,9 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
             } = &mut *guard;
             let model_ref: &SparseMoEModel = &*model;
             let prompt_ids = model_ref.encode_prompt(&prompt);
-            // For dense Q4 models with huge vocabularies (e.g. 151k), M=1 avoids 151k-row speculative lm_head overhead on open Q&A.
+            // For real Q4 models, SuffixDrafter proposes up to 4 tokens ONLY when a real trigram matches (0 overhead otherwise).
             let draft_len = if !model_ref.is_synthetic && model_ref.lm_head.is_q4() {
-                0
+                if speculative { 4 } else { 0 }
             } else if speculative {
                 15
             } else {
@@ -747,7 +755,12 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
             } else {
                 0.0
             };
-            let (_gen_ids, tel) = run_speculative_decode_streaming(
+            let racore_cfg = if racore_on {
+                RacoreConfig::balanced()
+            } else {
+                RacoreConfig::off()
+            };
+            let (_gen_ids, tel) = run_speculative_decode_streaming_racore(
                 pool,
                 model_ref,
                 state,
@@ -757,6 +770,7 @@ fn handle_client(mut stream: TcpStream, session: Arc<Mutex<RuntimeSession>>) {
                 ee_thresh,
                 use_oracle,
                 fast_i6,
+                racore_cfg,
                 |tok_id| {
                     let txt = model_ref.decode_token(tok_id);
                     let ok = send_sse_event(

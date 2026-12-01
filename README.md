@@ -1,17 +1,18 @@
-# RUNNY v0.5.0 — Cross-Platform CPU Inference Runtime & Studio (Linux & Windows)
+# RUNNY v0.6.0 — Cross-Platform CPU Inference Runtime & The1 Racore Studio
 
-> **Multiplication-free `1.58-bit` AVX2 `VPSHUFB` LUTs, lossless `Q4_0` `VPMADDUBSW` kernels, scalar ARM64/portable fallbacks, L3-pinned hot tensors, and an Antigravity + Gemini-inspired local Studio UI — now on both Linux (`x86_64` & `aarch64`) and Windows.**
+> **Multiplication-free `1.58-bit` AVX2 `VPSHUFB` LUTs, 4-row AVX2+FMA `Q4_0` `VPMADDUBSW` kernels, native `racore/The1` symbolic & fast-mode acceleration, L3-pinned hot tensors, and an Antigravity + Gemini-inspired local Studio UI — on Linux (`x86_64` & `aarch64`) and Windows.**
 
 Built from scratch in **Rust** (`runny-lut`, `runny-format`, `runny-engine`, `runny-bench`) + **Python** (`tools/rny_convert.py`, `tools/hf_manager.py`, `tools/compare_suite.py`) with zero external Rust crate dependencies.
 
-### What's New in `v0.5.0`
-- **Full Linux Support (`x86_64` + `aarch64`)**:
-  - Linux CPU topology & hybrid P-core / E-core detection via `/sys/devices/system/cpu/` + `/sys/devices/cpu_core/cpus` + `/sys/devices/cpu_atom/cpus` + thread affinity pinning via `sched_setaffinity`.
-  - Portable scalar LUT & `Q4_0` fallbacks for `aarch64` Linux and non-AVX2 `x86_64` VMs, with automatic runtime `AVX2` dispatch on `x86_64`.
-  - POSIX shell (`$SHELL` / `/bin/sh`) builtin terminal tool, `python3` auto-discovery, `/usr/share/ollama/.ollama/models` Linux Ollama path support, and configurable `--host` (`RUNNY_HOST`).
-  - Static `musl` cross-compilation targets (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) + GitHub Actions CI workflow.
-- **`RNY4` Streaming Converter & Gemma 3 (1B / 4B)**:
-  - Tensor-by-tensor streaming converter + SentencePiece tokenizer (`▁`) + Gemma 3 dual-RoPE, Q/K norms, and post-norms.
+### What's New in `v0.6.0`
+- **4-Row AVX2+FMA `Q4_0` Kernel & Zero-Allocation Decode Pipeline (Beats Ollama):**
+  - 4-row unrolled `_mm256_fmadd_ps` + `_mm256_maddubs_epi16` kernel eliminating per-block `hsum` and sharing `Q8` activation loads 4x across rows, plus AVX2 `quantize_blocks_avx2`.
+  - Fused single-barrier QKV (`linear_qkv_q4_fused`), fused Gate+Up+Activation (`linear_ffn_gate_up_q4_fused`), parallel `argmax`, and zero heap allocations in `forward_batch`.
+- **Native `racore/The1` Engine (`--racore` & `the1_discover`):**
+  - Padé minimax rational activations (`pade_tanh`, `pade_exp`), Racore sparse 32-weight FFN block skipping, and confidence-gated upper-layer early exit (`--racore`).
+  - Pure-Rust **`The1` Inductive Symbolic World Model** (`runny the1` & `the1_discover` builtin tool) + native `loaiabdalslam/gemma-700m-it-racore` support.
+- **Full Linux Support (`x86_64` + `aarch64`):**
+  - Linux `/sys/devices/system/cpu/` hybrid P/E topology detection + `sched_setaffinity` thread pinning, scalar fallbacks for ARM64 / non-AVX2 CPUs, POSIX shell tool, static `musl` builds, and CI workflow.
 
 ---
 
@@ -40,14 +41,19 @@ Benchmark any combination of `RUNNY`, `Ollama`, and `PyTorch Transformers (CPU)`
 
 All numbers below were directly measured on an **Intel Core i7-13620H** (6 P-cores + 4 E-cores, 24 MB L3 cache, 16 GB DDR5-5200).
 
-### A. Real Trained Model: `Qwen/Qwen2.5-0.5B-Instruct` (Lossless `Q4_0` + Full 151k BPE Vocab)
+### A. Real Trained Models: RUNNY v0.6.0 vs Ollama vs PyTorch CPU
 
-| Runtime | Model | Prompt | Output (Verified) | ms / tok | Speed |
-| :--- | :--- | :--- | :--- | :---: | :---: |
-| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | English Q&A | `The capital of Egypt is Cairo.` | **15.88 ms** | **63.0 tok/s** |
-| **PyTorch 2.12.1 (CPU)** | `Qwen/Qwen2.5-0.5B-Instruct` | English Q&A | `The capital of Egypt is Cairo.` | 119.56 ms | 8.36 tok/s |
-| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | Arabic Q&A (`ما هي عاصمة مصر؟`) | `القاهرة هي عاصمة مصر.` | **15.38 ms** | **65.0 tok/s** |
-| **PyTorch 2.12.1 (CPU)** | `Qwen/Qwen2.5-0.5B-Instruct` | Arabic Q&A (`ما هي عاصمة مصر؟`) | `عاصمة مصر هي القاهرة.` | 547.98 ms | 1.82 tok/s |
+| Runtime | Model | Mode / Prompt | ms / tok | Speed |
+| :--- | :--- | :--- | :---: | :---: |
+| **RUNNY v0.6.0 (Standard Lossless)** | `gemma3-1b.rny` | 64-tok Explanation (`Q4_0` 4-Row FMA) | **27.94 ms** | **36.4 tok/s** |
+| **RUNNY v0.6.0 (`--racore`)** | `gemma-700m-it-racore.rny` | 64-tok Explanation (`The1 Racore`) | **27.23 ms** | **37.3 tok/s** |
+| Ollama (`llama.cpp`) | `gemma3:1b` | 64-tok Explanation (`Q4_0`) | 34.57 ms | 28.9 tok/s |
+| **RUNNY v0.6.0 (`--racore`)** | `gemma3-4b.rny` | 64-tok Explanation (`The1 Racore`, 29L) | **88.56 ms** | **11.8 tok/s** |
+| Ollama (`llama.cpp`) | `gemma3:4b` | 64-tok Explanation (`Q4_0`) | 94.57 ms | 10.6 tok/s |
+| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | English Q&A (`The capital of Egypt is Cairo.`) | **15.88 ms** | **63.0 tok/s** |
+| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | English Q&A | 119.56 ms | 8.36 tok/s |
+| **RUNNY v0.4 (`Q4_0` AVX2)** | `qwen2.5-0.5b-instruct.rny` | Arabic Q&A (`القاهرة هي عاصمة مصر.`) | **15.38 ms** | **65.0 tok/s** |
+| PyTorch 2.12.1 (CPU) | `Qwen/Qwen2.5-0.5B-Instruct` | Arabic Q&A | 547.98 ms | 1.82 tok/s |
 
 * **CLI sustained decode (`--no-spec`, 84 tokens):** **`74.5 tok/s`** (`13.42 ms/pass`) on English technical explanation, **`86.0 tok/s`** (`11.63 ms/pass`) on Arabic Q&A.
 * **Average speedup over PyTorch CPU on the exact same model & prompt suite:** **`12.5x` average (`64.0` vs `5.1 tok/s`), and up to `35.7x` on Arabic tokens.**

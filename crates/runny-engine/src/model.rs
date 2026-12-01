@@ -3,14 +3,16 @@
 //! and embedded ByteLevel BPE tokenization.
 
 use crate::ops::{
-    apply_gated_activation, gqa_attention_batch_parallel, linear_weight_batch,
-    prepare_batch_activations, rmsnorm, RopeTable, WeightMatrix,
+    apply_gated_activation, argmax_parallel, gqa_attention_batch_parallel,
+    linear_ffn_gate_up_q4_fused, linear_qkv_q4_fused, linear_weight_batch,
+    prepare_batch_activations_reused, rmsnorm, PreparedBatch, RopeTable, WeightMatrix,
 };
 use crate::pool::PCorePool;
+use crate::racore::RacoreConfig;
 use crate::speculative::{verify_greedy_batch, SuffixDrafter};
 use crate::tokenizer::BpeTokenizer;
 use runny_format::{read_rny_file, ModelConfig, TensorDType, TensorPlacement};
-use runny_lut::q4::PackedQ4Matrix;
+use runny_lut::q4::{PackedQ4Matrix, QuantizedQ8Activations};
 use runny_lut::PackedTernaryMatrix;
 use std::io;
 use std::path::Path;
@@ -441,6 +443,8 @@ pub struct EngineState {
     pub i32_scratch: Vec<i32>,
     pub i7_scratch: Vec<i8>,
     pub scores_buf: Vec<f32>,
+    pub norm_scratch: Vec<f32>,
+    pub q8_scratch: Vec<QuantizedQ8Activations>,
 }
 
 impl EngineState {
@@ -450,6 +454,7 @@ impl EngineState {
         let kv_dim = config.n_kv_heads * config.head_dim;
         let max_ffn = config.shared_ffn_dim.max(config.expert_ffn_dim).max(64);
         let max_rows = config.vocab_size.max(q_dim).max(max_ffn).max(d);
+        let max_q8_blocks = d.max(max_ffn).div_ceil(32);
 
         let kv = (0..config.n_layers)
             .map(|_| KvLayerCache {
@@ -477,6 +482,10 @@ impl EngineState {
             i32_scratch: vec![0i32; max_batch * max_rows],
             i7_scratch: vec![0i8; d.max(max_ffn)],
             scores_buf: vec![0.0f32; max_seq],
+            norm_scratch: vec![0.0f32; d.max(config.head_dim)],
+            q8_scratch: (0..max_batch)
+                .map(|_| QuantizedQ8Activations::with_capacity_blocks(max_q8_blocks))
+                .collect(),
         }
     }
 }
@@ -516,6 +525,28 @@ pub fn forward_batch(
     pos: usize,
     early_exit_delta_threshold: f32,
     fast_i6: bool,
+) -> (Vec<u32>, usize) {
+    forward_batch_racore(
+        pool,
+        model,
+        state,
+        tokens,
+        pos,
+        early_exit_delta_threshold,
+        fast_i6,
+        RacoreConfig::off(),
+    )
+}
+
+pub fn forward_batch_racore(
+    pool: &PCorePool,
+    model: &SparseMoEModel,
+    state: &mut EngineState,
+    tokens: &[u32],
+    pos: usize,
+    early_exit_delta_threshold: f32,
+    fast_i6: bool,
+    racore: RacoreConfig,
 ) -> (Vec<u32>, usize) {
     let m_tokens = tokens.len();
     assert!(m_tokens > 0 && m_tokens <= state.max_batch);
@@ -558,69 +589,91 @@ pub fn forward_batch(
             );
         }
 
-        let qkv_prep = prepare_batch_activations(
-            pool,
-            &layer.wq,
-            &state.norm_buf[..m_tokens * d],
-            m_tokens,
-            d,
-            &mut state.i7_scratch,
-            fast_i6,
-        );
+        {
+            let qkv_prep = prepare_batch_activations_reused(
+                pool,
+                &layer.wq,
+                &state.norm_buf[..m_tokens * d],
+                m_tokens,
+                d,
+                &mut state.i7_scratch,
+                &mut state.q8_scratch,
+                fast_i6,
+            );
 
-        linear_weight_batch(
-            pool,
-            &layer.wq,
-            &qkv_prep,
-            &mut state.i32_scratch,
-            &mut state.q_buf,
-            non_temporal,
-            fast_i6,
-            fallback_scale,
-        );
-        linear_weight_batch(
-            pool,
-            &layer.wk,
-            &qkv_prep,
-            &mut state.i32_scratch,
-            &mut state.k_buf,
-            non_temporal,
-            fast_i6,
-            fallback_scale,
-        );
-        linear_weight_batch(
-            pool,
-            &layer.wv,
-            &qkv_prep,
-            &mut state.i32_scratch,
-            &mut state.v_buf,
-            non_temporal,
-            fast_i6,
-            fallback_scale,
-        );
+            if let (
+                WeightMatrix::Q4(wq4),
+                WeightMatrix::Q4(wk4),
+                WeightMatrix::Q4(wv4),
+                PreparedBatch::Q8(xs),
+            ) = (&layer.wq, &layer.wk, &layer.wv, &qkv_prep)
+            {
+                linear_qkv_q4_fused(
+                    pool,
+                    wq4,
+                    wk4,
+                    wv4,
+                    xs,
+                    &mut state.q_buf,
+                    &mut state.k_buf,
+                    &mut state.v_buf,
+                );
+            } else {
+                linear_weight_batch(
+                    pool,
+                    &layer.wq,
+                    &qkv_prep,
+                    &mut state.i32_scratch,
+                    &mut state.q_buf,
+                    non_temporal,
+                    fast_i6,
+                    fallback_scale,
+                );
+                linear_weight_batch(
+                    pool,
+                    &layer.wk,
+                    &qkv_prep,
+                    &mut state.i32_scratch,
+                    &mut state.k_buf,
+                    non_temporal,
+                    fast_i6,
+                    fallback_scale,
+                );
+                linear_weight_batch(
+                    pool,
+                    &layer.wv,
+                    &qkv_prep,
+                    &mut state.i32_scratch,
+                    &mut state.v_buf,
+                    non_temporal,
+                    fast_i6,
+                    fallback_scale,
+                );
+            }
+        }
 
         add_bias_batch(&mut state.q_buf, layer.bq.as_deref(), m_tokens, q_dim);
         add_bias_batch(&mut state.k_buf, layer.bk.as_deref(), m_tokens, kv_dim);
         add_bias_batch(&mut state.v_buf, layer.bv.as_deref(), m_tokens, kv_dim);
 
-        // Optional per-head Q/K RMSNorm (Gemma 3) before RoPE.
+        // Optional per-head Q/K RMSNorm (Gemma 3) before RoPE — zero allocation via `norm_scratch`.
         if let Some(ref qn) = layer.q_norm {
-            let mut tmp = vec![0.0f32; cfg.head_dim];
+            let tmp = &mut state.norm_scratch[..cfg.head_dim];
             for m in 0..m_tokens {
                 for h in 0..cfg.n_heads {
                     let s = m * q_dim + h * cfg.head_dim;
-                    rmsnorm(&state.q_buf[s..s + cfg.head_dim], qn, &mut tmp, cfg.rms_eps);
-                    state.q_buf[s..s + cfg.head_dim].copy_from_slice(&tmp);
+                    rmsnorm(&state.q_buf[s..s + cfg.head_dim], qn, tmp, cfg.rms_eps);
+                    state.q_buf[s..s + cfg.head_dim].copy_from_slice(tmp);
                 }
             }
         }
         if let Some(ref kn) = layer.k_norm {
-            let mut tmp = vec![0.0f32; cfg.head_dim];
+            let tmp = &mut state.norm_scratch[..cfg.head_dim];
             for m in 0..m_tokens {
                 for h in 0..cfg.n_kv_heads {
                     let s = m * kv_dim + h * cfg.head_dim;
-                    rmsnorm(&state.k_buf[s..s + cfg.head_dim], kn, &mut tmp, cfg.rms_eps);
-                    state.k_buf[s..s + cfg.head_dim].copy_from_slice(&tmp);
+                    rmsnorm(&state.k_buf[s..s + cfg.head_dim], kn, tmp, cfg.rms_eps);
+                    state.k_buf[s..s + cfg.head_dim].copy_from_slice(tmp);
                 }
             }
         }
@@ -662,31 +715,34 @@ pub fn forward_batch(
             cfg.head_dim,
         );
 
-        let wo_prep = prepare_batch_activations(
-            pool,
-            &layer.wo,
-            &state.attn_out[..m_tokens * q_dim],
-            m_tokens,
-            q_dim,
-            &mut state.i7_scratch,
-            fast_i6,
-        );
-        linear_weight_batch(
-            pool,
-            &layer.wo,
-            &wo_prep,
-            &mut state.i32_scratch,
-            &mut state.proj_out,
-            non_temporal,
-            fast_i6,
-            fallback_scale,
-        );
+        {
+            let wo_prep = prepare_batch_activations_reused(
+                pool,
+                &layer.wo,
+                &state.attn_out[..m_tokens * q_dim],
+                m_tokens,
+                q_dim,
+                &mut state.i7_scratch,
+                &mut state.q8_scratch,
+                fast_i6,
+            );
+            linear_weight_batch(
+                pool,
+                &layer.wo,
+                &wo_prep,
+                &mut state.i32_scratch,
+                &mut state.proj_out,
+                non_temporal,
+                fast_i6,
+                fallback_scale,
+            );
+        }
         if let Some(ref pan) = layer.post_attn_norm {
-            let mut normed = vec![0.0f32; d];
+            let normed = &mut state.norm_scratch[..d];
             for m in 0..m_tokens {
                 let slice = &mut state.proj_out[m * d..(m + 1) * d];
-                rmsnorm(slice, pan, &mut normed, cfg.rms_eps);
-                slice.copy_from_slice(&normed);
+                rmsnorm(slice, pan, normed, cfg.rms_eps);
+                slice.copy_from_slice(normed);
             }
         }
         for (h, &p) in state.hidden[..m_tokens * d]
@@ -707,69 +763,91 @@ pub fn forward_batch(
         }
 
         if cfg.shared_ffn_dim > 0 {
-            let ffn_prep = prepare_batch_activations(
-                pool,
-                &layer.shared_gate,
-                &state.norm_buf[..m_tokens * d],
-                m_tokens,
-                d,
-                &mut state.i7_scratch,
-                fast_i6,
-            );
-            linear_weight_batch(
-                pool,
-                &layer.shared_gate,
-                &ffn_prep,
-                &mut state.i32_scratch,
-                &mut state.ffn_gate,
-                non_temporal,
-                fast_i6,
-                fallback_scale,
-            );
-            linear_weight_batch(
-                pool,
-                &layer.shared_up,
-                &ffn_prep,
-                &mut state.i32_scratch,
-                &mut state.ffn_up,
-                non_temporal,
-                fast_i6,
-                fallback_scale,
-            );
             let sdim = cfg.shared_ffn_dim;
-            for m in 0..m_tokens {
-                apply_gated_activation(
-                    cfg.activation,
-                    &state.ffn_gate[m * sdim..(m + 1) * sdim],
-                    &state.ffn_up[m * sdim..(m + 1) * sdim],
-                    &mut state.ffn_mid[m * sdim..(m + 1) * sdim],
+            {
+                let ffn_prep = prepare_batch_activations_reused(
+                    pool,
+                    &layer.shared_gate,
+                    &state.norm_buf[..m_tokens * d],
+                    m_tokens,
+                    d,
+                    &mut state.i7_scratch,
+                    &mut state.q8_scratch,
+                    fast_i6,
+                );
+                if let (WeightMatrix::Q4(sg4), WeightMatrix::Q4(su4), PreparedBatch::Q8(xs)) =
+                    (&layer.shared_gate, &layer.shared_up, &ffn_prep)
+                {
+                    linear_ffn_gate_up_q4_fused(
+                        pool,
+                        sg4,
+                        su4,
+                        xs,
+                        cfg.activation,
+                        &mut state.ffn_gate,
+                        &mut state.ffn_up,
+                        &mut state.ffn_mid,
+                        if racore.enabled { racore.ffn_prune_rel } else { 0.0 },
+                    );
+                } else {
+                    linear_weight_batch(
+                        pool,
+                        &layer.shared_gate,
+                        &ffn_prep,
+                        &mut state.i32_scratch,
+                        &mut state.ffn_gate,
+                        non_temporal,
+                        fast_i6,
+                        fallback_scale,
+                    );
+                    linear_weight_batch(
+                        pool,
+                        &layer.shared_up,
+                        &ffn_prep,
+                        &mut state.i32_scratch,
+                        &mut state.ffn_up,
+                        non_temporal,
+                        fast_i6,
+                        fallback_scale,
+                    );
+                    for m in 0..m_tokens {
+                        apply_gated_activation(
+                            cfg.activation,
+                            &state.ffn_gate[m * sdim..(m + 1) * sdim],
+                            &state.ffn_up[m * sdim..(m + 1) * sdim],
+                            &mut state.ffn_mid[m * sdim..(m + 1) * sdim],
+                        );
+                    }
+                }
+            }
+            {
+                let mid_prep = prepare_batch_activations_reused(
+                    pool,
+                    &layer.shared_down,
+                    &state.ffn_mid[..m_tokens * sdim],
+                    m_tokens,
+                    sdim,
+                    &mut state.i7_scratch,
+                    &mut state.q8_scratch,
+                    fast_i6,
+                );
+                linear_weight_batch(
+                    pool,
+                    &layer.shared_down,
+                    &mid_prep,
+                    &mut state.i32_scratch,
+                    &mut state.ffn_out,
+                    non_temporal,
+                    fast_i6,
+                    1.0 / (sdim as f32).sqrt(),
                 );
             }
-            let mid_prep = prepare_batch_activations(
-                pool,
-                &layer.shared_down,
-                &state.ffn_mid[..m_tokens * sdim],
-                m_tokens,
-                sdim,
-                &mut state.i7_scratch,
-                fast_i6,
-            );
-            linear_weight_batch(
-                pool,
-                &layer.shared_down,
-                &mid_prep,
-                &mut state.i32_scratch,
-                &mut state.ffn_out,
-                non_temporal,
-                fast_i6,
-                1.0 / (sdim as f32).sqrt(),
-            );
             if let Some(ref pfn) = layer.post_ffn_norm {
-                let mut normed = vec![0.0f32; d];
+                let normed = &mut state.norm_scratch[..d];
                 for m in 0..m_tokens {
                     let slice = &mut state.ffn_out[m * d..(m + 1) * d];
-                    rmsnorm(slice, pfn, &mut normed, cfg.rms_eps);
-                    slice.copy_from_slice(&normed);
+                    rmsnorm(slice, pfn, normed, cfg.rms_eps);
+                    slice.copy_from_slice(normed);
                 }
             }
             for (h, &o) in state.hidden[..m_tokens * d]
@@ -813,35 +891,38 @@ pub fn forward_batch(
                     gathered_in[bi * d..(bi + 1) * d]
                         .copy_from_slice(&state.norm_buf[m * d..(m + 1) * d]);
                 }
-                let e_prep = prepare_batch_activations(
-                    pool,
-                    &expert.gate,
-                    &gathered_in[..bm * d],
-                    bm,
-                    d,
-                    &mut state.i7_scratch,
-                    fast_i6,
-                );
-                linear_weight_batch(
-                    pool,
-                    &expert.gate,
-                    &e_prep,
-                    &mut state.i32_scratch,
-                    &mut state.ffn_gate,
-                    true,
-                    fast_i6,
-                    fallback_scale,
-                );
-                linear_weight_batch(
-                    pool,
-                    &expert.up,
-                    &e_prep,
-                    &mut state.i32_scratch,
-                    &mut state.ffn_up,
-                    true,
-                    fast_i6,
-                    fallback_scale,
-                );
+                {
+                    let e_prep = prepare_batch_activations_reused(
+                        pool,
+                        &expert.gate,
+                        &gathered_in[..bm * d],
+                        bm,
+                        d,
+                        &mut state.i7_scratch,
+                        &mut state.q8_scratch,
+                        fast_i6,
+                    );
+                    linear_weight_batch(
+                        pool,
+                        &expert.gate,
+                        &e_prep,
+                        &mut state.i32_scratch,
+                        &mut state.ffn_gate,
+                        true,
+                        fast_i6,
+                        fallback_scale,
+                    );
+                    linear_weight_batch(
+                        pool,
+                        &expert.up,
+                        &e_prep,
+                        &mut state.i32_scratch,
+                        &mut state.ffn_up,
+                        true,
+                        fast_i6,
+                        fallback_scale,
+                    );
+                }
                 for bi in 0..bm {
                     apply_gated_activation(
                         cfg.activation,
@@ -850,25 +931,28 @@ pub fn forward_batch(
                         &mut state.ffn_mid[bi * edim..(bi + 1) * edim],
                     );
                 }
-                let mid_prep = prepare_batch_activations(
-                    pool,
-                    &expert.down,
-                    &state.ffn_mid[..bm * edim],
-                    bm,
-                    edim,
-                    &mut state.i7_scratch,
-                    fast_i6,
-                );
-                linear_weight_batch(
-                    pool,
-                    &expert.down,
-                    &mid_prep,
-                    &mut state.i32_scratch,
-                    &mut state.ffn_out,
-                    true,
-                    fast_i6,
-                    e_scale,
-                );
+                {
+                    let mid_prep = prepare_batch_activations_reused(
+                        pool,
+                        &expert.down,
+                        &state.ffn_mid[..bm * edim],
+                        bm,
+                        edim,
+                        &mut state.i7_scratch,
+                        &mut state.q8_scratch,
+                        fast_i6,
+                    );
+                    linear_weight_batch(
+                        pool,
+                        &expert.down,
+                        &mid_prep,
+                        &mut state.i32_scratch,
+                        &mut state.ffn_out,
+                        true,
+                        fast_i6,
+                        e_scale,
+                    );
+                }
                 for (bi, &m) in bucket.iter().enumerate() {
                     let dst = &mut state.hidden[m * d..(m + 1) * d];
                     let src = &state.ffn_out[bi * d..(bi + 1) * d];
@@ -879,14 +963,26 @@ pub fn forward_batch(
             }
         }
 
-        if early_exit_delta_threshold > 0.0 && (l_idx + 1) >= cfg.min_exit_layer {
+        let ee_thresh = if racore.enabled && racore.early_exit_threshold > 0.0 {
+            racore.early_exit_threshold
+        } else {
+            early_exit_delta_threshold
+        };
+        let min_exit = if racore.enabled {
+            ((cfg.n_layers as f32) * racore.min_exit_fraction)
+                .round()
+                .max(1.0) as usize
+        } else {
+            cfg.min_exit_layer
+        };
+        if ee_thresh > 0.0 && (l_idx + 1) >= min_exit {
             let mut h_sq = 0.0f32;
             let mut d_sq = 0.0f32;
             for (&h, &delta) in state.hidden[..d].iter().zip(state.ffn_out[..d].iter()) {
                 h_sq += h * h;
                 d_sq += delta * delta;
             }
-            if h_sq > 1e-8 && (d_sq / h_sq).sqrt() < early_exit_delta_threshold {
+            if h_sq > 1e-8 && (d_sq / h_sq).sqrt() < ee_thresh {
                 break;
             }
         }
@@ -900,30 +996,38 @@ pub fn forward_batch(
             cfg.rms_eps,
         );
     }
-    let lm_prep = prepare_batch_activations(
-        pool,
-        &model.lm_head,
-        &state.norm_buf[..m_tokens * d],
-        m_tokens,
-        d,
-        &mut state.i7_scratch,
-        fast_i6,
-    );
-    linear_weight_batch(
-        pool,
-        &model.lm_head,
-        &lm_prep,
-        &mut state.i32_scratch,
-        &mut state.logits_f32,
-        false,
-        fast_i6,
-        fallback_scale,
-    );
+    {
+        let lm_prep = prepare_batch_activations_reused(
+            pool,
+            &model.lm_head,
+            &state.norm_buf[..m_tokens * d],
+            m_tokens,
+            d,
+            &mut state.i7_scratch,
+            &mut state.q8_scratch,
+            fast_i6,
+        );
+        linear_weight_batch(
+            pool,
+            &model.lm_head,
+            &lm_prep,
+            &mut state.i32_scratch,
+            &mut state.logits_f32,
+            false,
+            fast_i6,
+            fallback_scale,
+        );
+    }
+
+    let vocab_size = cfg.vocab_size;
+    if m_tokens == 1 {
+        let tok = argmax_parallel(pool, &state.logits_f32[..vocab_size]);
+        return (vec![tok], layers_executed);
+    }
 
     let mut next_tokens = vec![0u32; m_tokens];
     let next_ptr = next_tokens.as_mut_ptr() as usize;
     let logits_ref = &state.logits_f32;
-    let vocab_size = cfg.vocab_size;
 
     pool.parallel_for(|tid, n_threads| {
         let mut m = tid;
@@ -982,6 +1086,37 @@ pub fn run_speculative_decode_streaming<F>(
     early_exit_delta_threshold: f32,
     simulate_perfect_draft_oracle: bool,
     fast_i6: bool,
+    on_token: F,
+) -> (Vec<u32>, DecodeTelemetry)
+where
+    F: FnMut(u32) -> bool,
+{
+    run_speculative_decode_streaming_racore(
+        pool,
+        model,
+        state,
+        prompt,
+        gen_tokens,
+        draft_len,
+        early_exit_delta_threshold,
+        simulate_perfect_draft_oracle,
+        fast_i6,
+        RacoreConfig::off(),
+        on_token,
+    )
+}
+
+pub fn run_speculative_decode_streaming_racore<F>(
+    pool: &PCorePool,
+    model: &SparseMoEModel,
+    state: &mut EngineState,
+    prompt: &[u32],
+    gen_tokens: usize,
+    draft_len: usize,
+    early_exit_delta_threshold: f32,
+    simulate_perfect_draft_oracle: bool,
+    fast_i6: bool,
+    racore: RacoreConfig,
     mut on_token: F,
 ) -> (Vec<u32>, DecodeTelemetry)
 where
@@ -995,7 +1130,8 @@ where
         for &t in chunk {
             drafter.observe(t);
         }
-        let (preds, _) = forward_batch(pool, model, state, chunk, pos, 0.0, fast_i6);
+        let (preds, _) =
+            forward_batch_racore(pool, model, state, chunk, pos, 0.0, fast_i6, RacoreConfig::off());
         pos += chunk.len();
         last_pred = *preds.last().unwrap_or(&0);
     }
@@ -1047,7 +1183,7 @@ where
         let batch_len = batch.len().min(state.max_batch);
         batch.truncate(batch_len);
 
-        let (preds, layers_run) = forward_batch(
+        let (preds, layers_run) = forward_batch_racore(
             pool,
             model,
             state,
@@ -1055,6 +1191,7 @@ where
             pos,
             early_exit_delta_threshold,
             fast_i6,
+            racore,
         );
         passes += 1;
         total_layers += layers_run;

@@ -310,11 +310,86 @@ struct SharedState {
 unsafe impl Sync for SharedState {}
 unsafe impl Send for SharedState {}
 
-/// Persistent spin-barrier thread pool pinned to P-cores (main thread acts as worker 0).
+fn spawn_worker(
+    s: std::sync::Arc<SharedState>,
+    tid: usize,
+    target: usize,
+    high_priority: bool,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        os_impl::pin_thread_cpu(target, high_priority);
+        #[cfg(not(target_os = "linux"))]
+        pin_thread(target, high_priority);
+        let mut seen_epoch = 0usize;
+        loop {
+            // Tight spin wait for sub-microsecond dispatch between layers, then park cleanly at 0% CPU when idle.
+            let mut spins = 0u32;
+            loop {
+                let cur = s.epoch.0.load(Ordering::Acquire);
+                if s.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                if cur != seen_epoch {
+                    seen_epoch = cur;
+                    break;
+                }
+                std::hint::spin_loop();
+                spins = spins.wrapping_add(1);
+                if spins >= 8192 {
+                    let guard = s.park_mu.lock().unwrap();
+                    s.sleeping_count.0.fetch_add(1, Ordering::SeqCst);
+                    if s.shutdown.load(Ordering::Acquire) {
+                        s.sleeping_count.0.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    if s.epoch.0.load(Ordering::SeqCst) == seen_epoch {
+                        let _g = s.park_cv.wait(guard).unwrap();
+                    }
+                    s.sleeping_count.0.fetch_sub(1, Ordering::SeqCst);
+                    spins = 0;
+                }
+            }
+
+            if s.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let fn_ptr = s.job_fn.0.load(Ordering::Acquire);
+            let ctx_ptr = s.job_ctx.0.load(Ordering::Acquire);
+            if fn_ptr != 0 {
+                let f: unsafe fn(usize, usize, usize) = unsafe { std::mem::transmute(fn_ptr) };
+                unsafe { f(tid, s.n_workers, ctx_ptr) };
+            }
+
+            s.done_count.0.fetch_add(1, Ordering::Release);
+        }
+    })
+}
+
+fn new_shared(n_workers: usize) -> std::sync::Arc<SharedState> {
+    std::sync::Arc::new(SharedState {
+        epoch: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
+        done_count: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
+        sleeping_count: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
+        shutdown: AtomicBool::new(false),
+        job_fn: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
+        job_ctx: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
+        n_workers,
+        park_mu: Mutex::new(()),
+        park_cv: Condvar::new(),
+    })
+}
+
+/// Persistent spin-barrier thread pool pinned to P-cores (main thread acts as worker 0),
+/// plus dynamic work-stealing E-core helpers for DRAM-bandwidth-bound Q4_0 layers.
 pub struct PCorePool {
     shared: std::sync::Arc<SharedState>,
     handles: Vec<JoinHandle<()>>,
+    e_shared: Option<std::sync::Arc<SharedState>>,
+    e_handles: Vec<JoinHandle<()>>,
     pub n_threads: usize,
+    pub n_all_threads: usize,
+    pub use_e_cores: bool,
     pub topology: CoreTopology,
 }
 
@@ -322,100 +397,63 @@ impl PCorePool {
     pub fn new() -> Self {
         let topology = detect_topology();
         #[cfg(target_os = "linux")]
-        let worker_targets: Vec<usize> = if topology.p_core_ids.is_empty() {
-            vec![0]
-        } else {
-            topology.p_core_ids.clone()
-        };
+        let (p_targets, e_targets) = (
+            if topology.p_core_ids.is_empty() {
+                vec![0]
+            } else {
+                topology.p_core_ids.clone()
+            },
+            topology.e_core_ids.clone(),
+        );
         #[cfg(not(target_os = "linux"))]
-        let worker_targets: Vec<usize> = if topology.p_core_masks.is_empty() {
-            vec![1]
-        } else {
-            topology.p_core_masks.clone()
-        };
-        let n_threads = worker_targets.len();
-
-        let do_pin = |target: usize| {
-            #[cfg(target_os = "linux")]
-            os_impl::pin_thread_cpu(target, true);
-            #[cfg(not(target_os = "linux"))]
-            pin_thread(target, true);
-        };
+        let (p_targets, e_targets) = (
+            if topology.p_core_masks.is_empty() {
+                vec![1]
+            } else {
+                topology.p_core_masks.clone()
+            },
+            topology.e_core_masks.clone(),
+        );
+        let n_threads = p_targets.len();
+        // Default to pure P-core spin pool (saturates dual-channel DDR5 with zero E-core contention).
+        // Set RUNNY_PE_POOL=1 on systems with many slow cores where extra DRAM request queues help.
+        let use_e_cores = !e_targets.is_empty()
+            && std::env::var("RUNNY_PE_POOL").map(|v| v == "1").unwrap_or(false);
 
         // Pin calling thread to P-core 0.
-        do_pin(worker_targets[0]);
+        #[cfg(target_os = "linux")]
+        os_impl::pin_thread_cpu(p_targets[0], true);
+        #[cfg(not(target_os = "linux"))]
+        pin_thread(p_targets[0], true);
 
-        let shared = std::sync::Arc::new(SharedState {
-            epoch: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
-            done_count: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
-            sleeping_count: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
-            shutdown: AtomicBool::new(false),
-            job_fn: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
-            job_ctx: CacheAlignedAtomicUsize(AtomicUsize::new(0)),
-            n_workers: n_threads,
-            park_mu: Mutex::new(()),
-            park_cv: Condvar::new(),
-        });
-
+        let shared = new_shared(n_threads);
         let mut handles = Vec::with_capacity(n_threads.saturating_sub(1));
-        for tid in 1..n_threads {
-            let s = shared.clone();
-            let target = worker_targets[tid];
-            handles.push(thread::spawn(move || {
-                #[cfg(target_os = "linux")]
-                os_impl::pin_thread_cpu(target, true);
-                #[cfg(not(target_os = "linux"))]
-                pin_thread(target, true);
-                let mut seen_epoch = 0usize;
-                loop {
-                    // Tight spin wait for sub-microsecond dispatch between layers, then park cleanly at 0% CPU when idle.
-                    let mut spins = 0u32;
-                    loop {
-                        let cur = s.epoch.0.load(Ordering::Acquire);
-                        if s.shutdown.load(Ordering::Acquire) {
-                            return;
-                        }
-                        if cur != seen_epoch {
-                            seen_epoch = cur;
-                            break;
-                        }
-                        std::hint::spin_loop();
-                        spins = spins.wrapping_add(1);
-                        if spins >= 8192 {
-                            let guard = s.park_mu.lock().unwrap();
-                            s.sleeping_count.0.fetch_add(1, Ordering::SeqCst);
-                            if s.shutdown.load(Ordering::Acquire) {
-                                s.sleeping_count.0.fetch_sub(1, Ordering::SeqCst);
-                                return;
-                            }
-                            if s.epoch.0.load(Ordering::SeqCst) == seen_epoch {
-                                let _g = s.park_cv.wait(guard).unwrap();
-                            }
-                            s.sleeping_count.0.fetch_sub(1, Ordering::SeqCst);
-                            spins = 0;
-                        }
-                    }
-
-                    if s.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let fn_ptr = s.job_fn.0.load(Ordering::Acquire);
-                    let ctx_ptr = s.job_ctx.0.load(Ordering::Acquire);
-                    if fn_ptr != 0 {
-                        let f: unsafe fn(usize, usize, usize) =
-                            unsafe { std::mem::transmute(fn_ptr) };
-                        unsafe { f(tid, s.n_workers, ctx_ptr) };
-                    }
-
-                    s.done_count.0.fetch_add(1, Ordering::Release);
-                }
-            }));
+        for (tid, &target) in p_targets.iter().enumerate().skip(1) {
+            handles.push(spawn_worker(shared.clone(), tid, target, true));
         }
 
+        let (e_shared, e_handles) = if use_e_cores {
+            let n_e = e_targets.len();
+            let es = new_shared(n_e);
+            let eh = e_targets
+                .iter()
+                .enumerate()
+                .map(|(idx, &target)| spawn_worker(es.clone(), idx, target, false))
+                .collect();
+            (Some(es), eh)
+        } else {
+            (None, Vec::new())
+        };
+
+        let n_all_threads = n_threads + e_handles.len();
         Self {
             shared,
             handles,
+            e_shared,
+            e_handles,
             n_threads,
+            n_all_threads,
+            use_e_cores,
             topology,
         }
     }
@@ -460,6 +498,88 @@ impl PCorePool {
             std::hint::spin_loop();
         }
     }
+
+    /// Dynamic chunk work-stealing across P-cores + E-cores (saturates multi-channel DDR5 with zero P/E skew).
+    #[inline]
+    pub fn parallel_for_dynamic_all<F>(&self, total: usize, chunk_size: usize, f: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        if total == 0 {
+            return;
+        }
+        let chunk = chunk_size.max(1);
+        if self.n_all_threads == 1 || total <= chunk * 2 {
+            f(0, total);
+            return;
+        }
+
+        let cursor = CacheAlignedAtomicUsize(AtomicUsize::new(0));
+        let worker_job = |_: usize, _: usize| loop {
+            let start = cursor.0.fetch_add(chunk, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end = (start + chunk).min(total);
+            f(start, end);
+        };
+
+        let Some(ref es) = self.e_shared else {
+            self.parallel_for(|tid, nt| worker_job(tid, nt));
+            return;
+        };
+
+        // Use all P-cores + E-cores only when matrix is big enough to amortize waking E-cores.
+        if total < chunk * self.n_all_threads * 2 {
+            self.parallel_for(|tid, nt| worker_job(tid, nt));
+            return;
+        }
+
+        // Dispatch both E-core group and P-core group using the same work-stealing closure.
+        fn run_both<J: Fn(usize, usize) + Sync>(
+            pool: &PCorePool,
+            es: &SharedState,
+            job: &J,
+        ) {
+            unsafe fn tramp<J: Fn(usize, usize) + Sync>(tid: usize, nt: usize, ctx: usize) {
+                let func = &*(ctx as *const J);
+                func(tid, nt);
+            }
+            let fn_addr = tramp::<J> as *const () as usize;
+            let ctx_addr = job as *const J as usize;
+
+            es.done_count.0.store(0, Ordering::Release);
+            es.job_fn.0.store(fn_addr, Ordering::Release);
+            es.job_ctx.0.store(ctx_addr, Ordering::Release);
+            es.epoch.0.fetch_add(1, Ordering::SeqCst);
+            if es.sleeping_count.0.load(Ordering::SeqCst) > 0 {
+                let _g = es.park_mu.lock().unwrap();
+                es.park_cv.notify_all();
+            }
+
+            pool.shared.done_count.0.store(0, Ordering::Release);
+            pool.shared.job_fn.0.store(fn_addr, Ordering::Release);
+            pool.shared.job_ctx.0.store(ctx_addr, Ordering::Release);
+            pool.shared.epoch.0.fetch_add(1, Ordering::SeqCst);
+            if pool.shared.sleeping_count.0.load(Ordering::SeqCst) > 0 {
+                let _g = pool.shared.park_mu.lock().unwrap();
+                pool.shared.park_cv.notify_all();
+            }
+
+            job(0, pool.n_all_threads);
+
+            let p_target = pool.n_threads - 1;
+            while pool.shared.done_count.0.load(Ordering::Acquire) < p_target {
+                std::hint::spin_loop();
+            }
+            let e_target = pool.e_handles.len();
+            while es.done_count.0.load(Ordering::Acquire) < e_target {
+                std::hint::spin_loop();
+            }
+        }
+
+        run_both(self, es, &worker_job);
+    }
 }
 
 impl Drop for PCorePool {
@@ -471,7 +591,19 @@ impl Drop for PCorePool {
             let _g = self.shared.park_mu.lock().unwrap();
             self.shared.park_cv.notify_all();
         }
+        if let Some(ref es) = self.e_shared {
+            es.job_fn.0.store(0, Ordering::Release);
+            es.shutdown.store(true, Ordering::Release);
+            es.epoch.0.fetch_add(1, Ordering::AcqRel);
+            {
+                let _g = es.park_mu.lock().unwrap();
+                es.park_cv.notify_all();
+            }
+        }
         for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+        for h in self.e_handles.drain(..) {
             let _ = h.join();
         }
     }

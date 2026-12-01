@@ -78,7 +78,7 @@ def run_runny_prompt(repo_root: Path, target: str, prompt: str, max_tokens: int)
             if m_ms:
                 ms_pass = float(m_ms.group(1))
     return {
-        "runtime": "RUNNY v0.5",
+        "runtime": "RUNNY v0.6",
         "model": target,
         "prompt": prompt,
         "tokens": tokens,

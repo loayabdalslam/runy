@@ -268,6 +268,45 @@ pub fn tool_run_terminal(root: &Path, command: &str) -> Result<String, String> {
     ))
 }
 
+pub fn tool_the1_discover(vars_csv: &str, rows_semicolon: &str, target_name: &str) -> Result<String, String> {
+    let vars: Vec<String> = vars_csv
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut x_rows = Vec::new();
+    let mut y_vals = Vec::new();
+    for line in rows_semicolon.split(';').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let nums: Vec<f64> = line
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .collect();
+        if nums.len() >= 2 {
+            y_vals.push(*nums.last().unwrap());
+            x_rows.push(nums[..nums.len() - 1].to_vec());
+        }
+    }
+    if x_rows.is_empty() {
+        return Err("Provide observation rows as 'x1,x2,y; x1,x2,y; ...'".to_string());
+    }
+    let res = crate::racore::the1_discover(
+        &x_rows,
+        &y_vals,
+        &vars,
+        if target_name.trim().is_empty() { "y" } else { target_name.trim() },
+        0.04,
+    );
+    Ok(format!(
+        "{{\"equation\":\"{}\",\"latex\":\"{}\",\"train_r2\":{:.6},\"rmse\":{:.6},\"complexity\":{},\"elapsed_ms\":{:.3}}}",
+        json_escape(&res.equation),
+        json_escape(&res.latex),
+        res.train_r2,
+        res.rmse,
+        res.complexity,
+        res.elapsed_ms
+    ))
+}
+
 pub fn tool_inspect_rny(root: &Path, rel: &str) -> Result<String, String> {
     let p = resolve_workspace_path(root, rel)?;
     let (hdr, descs) = read_rny_header(&p).map_err(|e| e.to_string())?;

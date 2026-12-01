@@ -236,7 +236,7 @@ def bench_runny_cli(repo_root: Path) -> List[Dict[str, Any]]:
                 tok_s = float(metrics[0].replace("tok/s", "").strip())
                 ms_pass = float(metrics[1].replace("ms/pass", "").strip())
                 rows.append({
-                    "runtime": "RUNNY v0.5 (1.58-bit LUT)",
+                    "runtime": "RUNNY v0.6 (AVX2+FMA / Racore)",
                     "model": f"6.86B Ultra-Sparse MoE — {label}",
                     "ram_gb": 1.64,
                     "ms_per_pass": round(ms_pass, 2),

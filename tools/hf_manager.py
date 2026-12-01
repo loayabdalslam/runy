@@ -126,11 +126,15 @@ def scan_local_models(repo_root: Path) -> Dict[str, Any]:
                 ollama_models.append(name)
                 blob = rny_convert.resolve_ollama_blob(name)
                 slug = name.replace(":", "-").replace("/", "-").lower() + ".rny"
+                short_slug = name.split("/")[-1].split(":")[0].lower() + ".rny"
+                rny_p = existing_rny.get(slug) or existing_rny.get(short_slug)
+                if not rny_p and name in ("gemma3:1b", "gemma3:4b"):
+                    rny_p = existing_rny.get(name.replace(":", "-") + ".rny")
                 ollama_details.append({
                     "name": name,
                     "target": f"ollama:{name}",
                     "size_mb": round((blob.stat().st_size if blob else m.get("size", 0)) / (1024 * 1024), 1),
-                    "rny_path": existing_rny.get(slug),
+                    "rny_path": rny_p,
                 })
     except Exception:
         pass
